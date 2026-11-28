@@ -477,7 +477,7 @@ impl HiveRegistryReader {
             .ok_or_else(|| ForensicError::registry_invalid_handle(id as i64))
     }
 
-    fn cached_key_values(&self, id: u64) -> ForensicResult<Vec<(String, RegValue)>> {
+    fn cached_key_values(&self, id: u64) -> ForensicResult<Vec<(RegString, RegValue)>> {
         let path = self.cached_key_path(id)?;
         let mounted = self.mounted.lock().unwrap();
         Ok(match mounted.get_cell(&path) {
@@ -640,24 +640,20 @@ fn not_implemented(feature: &str) -> ForensicError {
     ForensicError::other("registry", format!("{feature} is not implemented yet"))
 }
 
-/// Shared mapping from a [crate::mounted_map::MountedCell]'s values to the `(String, RegValue)`
+/// Shared mapping from a [crate::mounted_map::MountedCell]'s values to the `(RegString, RegValue)`
 /// shape [Registry::values_raw] expects — used by both the reader-level [HiveKind::Cached] arms
 /// and (once implemented) the per-hive mounted-key arms, so the mapping only lives in one place.
-fn mounted_cell_values(cell: &crate::mounted_map::MountedCell) -> Vec<(String, RegValue)> {
-    cell.value_entries().map(|(k, v)| (k.to_string(), v.clone())).collect()
+fn mounted_cell_values(cell: &crate::mounted_map::MountedCell) -> Vec<(RegString, RegValue)> {
+    cell.value_entries()
+        .map(|(k, v)| (RegString::from(k), v.clone()))
+        .collect()
 }
 
 /// Shared mapping from a [crate::mounted_map::MountedCell]'s child key names to [KeyEntry] —
 /// mounted keys have no real on-disk timestamp, so `last_write` is always `None`, matching the
 /// synthetic [HiveKind::LmRoot]/[HiveKind::UsersRoot] entries.
 fn mounted_cell_keys(cell: &crate::mounted_map::MountedCell) -> Vec<KeyEntry> {
-    cell.key_names()
-        .map(|name| KeyEntry {
-            name: name.to_string(),
-            last_write: None,
-            allocated: true,
-        })
-        .collect()
+    cell.key_names().map(|name| KeyEntry::new(name, None, true)).collect()
 }
 
 /// Locks a hive without blocking (`try_lock`, not `lock`) so a re-entrant lock attempt (e.g. a
@@ -831,7 +827,7 @@ fn read_value_from_hive(hive: &mut HiveFiles, offset: u64, value_name: &str) -> 
     decode_value_cell(hive, data_type, data_offset, data_size, flags)
 }
 
-fn values_from_hive(hive: &mut HiveFiles, offset: u64) -> ForensicResult<Vec<(String, RegValue)>> {
+fn values_from_hive(hive: &mut HiveFiles, offset: u64) -> ForensicResult<Vec<(RegString, RegValue)>> {
     let cell = hive.get_cell_at_offset(offset)?;
     let key_node = match cell {
         HiveCell::KeyNode(v) => v,
@@ -926,11 +922,11 @@ fn keys_from_hive(hive: &mut HiveFiles, offset: u64) -> ForensicResult<Vec<KeyEn
             }
         };
         match cell {
-            HiveCell::KeyNode(v) => subkeys.push(KeyEntry {
-                name: v.key_name.clone(),
-                last_write: Some(ForensicTimestamp::from_win_filetime(v.last_written_timestamp)),
-                allocated: true,
-            }),
+            HiveCell::KeyNode(v) => subkeys.push(KeyEntry::new(
+                v.key_name.clone(),
+                Some(ForensicTimestamp::from_win_filetime(v.last_written_timestamp)),
+                true,
+            )),
             HiveCell::IndexLeaf(v) => offsets.extend(v.elements.iter().map(|e| e.offset)),
             _ => {}
         }
@@ -1065,8 +1061,10 @@ pub struct HiveKeysIter<'a> {
     pending: VecDeque<u32>,
 }
 impl<'a> Iterator for HiveKeysIter<'a> {
-    type Item = KeyEntry;
-    fn next(&mut self) -> Option<KeyEntry> {
+    type Item = ForensicResult<KeyEntry>;
+    /// Never yields an `Err` today: an offset that does not resolve to a cell is skipped, as
+    /// [Registry::keys_raw] skips it.
+    fn next(&mut self) -> Option<ForensicResult<KeyEntry>> {
         loop {
             let offset = self.pending.pop_front()?;
             let cell = match self.hive.get_cell_at_offset(offset as u64) {
@@ -1078,11 +1076,11 @@ impl<'a> Iterator for HiveKeysIter<'a> {
             };
             match cell {
                 HiveCell::KeyNode(v) => {
-                    return Some(KeyEntry {
-                        name: v.key_name.clone(),
-                        last_write: Some(ForensicTimestamp::from_win_filetime(v.last_written_timestamp)),
-                        allocated: true,
-                    });
+                    return Some(Ok(KeyEntry::new(
+                        v.key_name.clone(),
+                        Some(ForensicTimestamp::from_win_filetime(v.last_written_timestamp)),
+                        true,
+                    )));
                 }
                 HiveCell::HashLeaf(v) => self.pending.extend(v.elements.iter().map(|e| e.offset)),
                 HiveCell::FastLeaf(v) => self.pending.extend(v.elements.iter().map(|e| e.offset)),
@@ -1103,8 +1101,11 @@ pub struct HiveValuesIter<'a> {
     pending: VecDeque<u32>,
 }
 impl<'a> Iterator for HiveValuesIter<'a> {
-    type Item = (String, RegValue);
-    fn next(&mut self) -> Option<(String, RegValue)> {
+    type Item = ForensicResult<(RegString, RegValue)>;
+    /// A value whose data cannot be decoded is an `Err` item, and the rest still come. An entry
+    /// of the offsets list that does not resolve to a value cell (the list cell's slack past the
+    /// key's value count, typically) is not a value, and is skipped.
+    fn next(&mut self) -> Option<ForensicResult<(RegString, RegValue)>> {
         loop {
             let offset = self.pending.pop_front()?;
             let cell = match self.hive.get_cell_at_offset(offset as u64) {
@@ -1124,13 +1125,15 @@ impl<'a> Iterator for HiveValuesIter<'a> {
                 ),
                 _ => continue,
             };
-            match decode_value_cell(&mut self.hive, data_type, data_offset, data_size, flags) {
-                Ok(v) => return Some((name, v)),
-                Err(e) => {
-                    warn!("skipping undecodable value {}: {:?}", name, e);
-                    continue;
-                }
-            }
+            return Some(
+                match decode_value_cell(&mut self.hive, data_type, data_offset, data_size, flags) {
+                    Ok(v) => Ok((name, v)),
+                    Err(e) => {
+                        warn!("undecodable value {}: {:?}", name, e);
+                        Err(e)
+                    }
+                },
+            );
         }
     }
 }
@@ -1501,7 +1504,7 @@ impl HiveFiles {
             return;
         };
         for entry in mounted_cell_keys(cell) {
-            if !keys.iter().any(|k| k.name == entry.name) {
+            if !keys.iter().any(|k| k.name.as_str() == entry.name.as_str()) {
                 keys.push(entry);
             }
         }
@@ -1510,7 +1513,7 @@ impl HiveFiles {
     /// If `offset` was reached through a path-based open, appends any values mounted directly
     /// under that same path to `values` — real values always take precedence over a same-named
     /// mounted value.
-    fn merge_mounted_values(&self, offset: u64, values: &mut Vec<(String, RegValue)>) {
+    fn merge_mounted_values(&self, offset: u64, values: &mut Vec<(RegString, RegValue)>) {
         let Some(path) = self.real_key_paths.get(&offset) else {
             return;
         };
@@ -1518,7 +1521,7 @@ impl HiveFiles {
             return;
         };
         for entry in mounted_cell_values(cell) {
-            if !values.iter().any(|(name, _)| *name == entry.0) {
+            if !values.iter().any(|(name, _)| name.as_str() == entry.0.as_str()) {
                 values.push(entry);
             }
         }
@@ -1962,7 +1965,7 @@ impl Registry for HiveRegistryReader {
         }
     }
 
-    fn values_raw(&self, key: &RawKey) -> ForensicResult<Vec<(String, RegValue)>> {
+    fn values_raw(&self, key: &RawKey) -> ForensicResult<Vec<(RegString, RegValue)>> {
         let (kind, payload) = unpack_raw_key(key)?;
         match kind {
             HiveKind::LmRoot | HiveKind::UsersRoot => Ok(Vec::new()),
@@ -1990,20 +1993,12 @@ impl Registry for HiveRegistryReader {
             HiveKind::LmRoot => Ok(self
                 .list_hklm_keys()?
                 .into_iter()
-                .map(|name| KeyEntry {
-                    name,
-                    last_write: None,
-                    allocated: true,
-                })
+                .map(|name| KeyEntry::new(name, None, true))
                 .collect()),
             HiveKind::UsersRoot => Ok(self
                 .users
                 .iter()
-                .map(|(name, _)| KeyEntry {
-                    name: name.clone(),
-                    last_write: None,
-                    allocated: true,
-                })
+                .map(|(name, _)| KeyEntry::new(name.as_str(), None, true))
                 .collect()),
             HiveKind::Cached => {
                 self.require_cached_key(payload)?;
@@ -2088,13 +2083,13 @@ impl Registry for HiveRegistryReader {
     fn values_iter_raw<'a>(
         &'a self,
         key: &RawKey,
-    ) -> ForensicResult<Box<dyn Iterator<Item = (String, RegValue)> + 'a>> {
+    ) -> ForensicResult<Box<dyn Iterator<Item = ForensicResult<(RegString, RegValue)>> + 'a>> {
         let (kind, payload) = unpack_raw_key(key)?;
         match kind {
             HiveKind::LmRoot | HiveKind::UsersRoot => Ok(Box::new(std::iter::empty())),
             HiveKind::Cached => {
                 self.require_cached_key(payload)?;
-                Ok(Box::new(self.cached_key_values(payload)?.into_iter()))
+                Ok(Box::new(self.cached_key_values(payload)?.into_iter().map(Ok)))
             }
             real_kind => {
                 let hive_cell = self.hive_for_kind(real_kind)?;
@@ -2106,7 +2101,7 @@ impl Registry for HiveRegistryReader {
                             Some(cell) => mounted_cell_values(cell),
                             None => Vec::new(),
                         };
-                        return Ok(Box::new(values.into_iter()));
+                        return Ok(Box::new(values.into_iter().map(Ok)));
                     }
                 };
                 let cell = hive.get_cell_at_offset(offset)?;
@@ -2132,10 +2127,15 @@ impl Registry for HiveRegistryReader {
         }
     }
 
-    fn keys_iter_raw<'a>(&'a self, key: &RawKey) -> ForensicResult<Box<dyn Iterator<Item = KeyEntry> + 'a>> {
+    fn keys_iter_raw<'a>(
+        &'a self,
+        key: &RawKey,
+    ) -> ForensicResult<Box<dyn Iterator<Item = ForensicResult<KeyEntry>> + 'a>> {
         let (kind, payload) = unpack_raw_key(key)?;
         match kind {
-            HiveKind::LmRoot | HiveKind::UsersRoot | HiveKind::Cached => Ok(Box::new(self.keys_raw(key)?.into_iter())),
+            HiveKind::LmRoot | HiveKind::UsersRoot | HiveKind::Cached => {
+                Ok(Box::new(self.keys_raw(key)?.into_iter().map(Ok)))
+            }
             real_kind => {
                 let hive_cell = self.hive_for_kind(real_kind)?;
                 let mut hive = try_lock_hive(hive_cell)?;
@@ -2146,7 +2146,7 @@ impl Registry for HiveRegistryReader {
                             Some(cell) => mounted_cell_keys(cell),
                             None => Vec::new(),
                         };
-                        return Ok(Box::new(keys.into_iter()));
+                        return Ok(Box::new(keys.into_iter().map(Ok)));
                     }
                 };
                 let cell = hive.get_cell_at_offset(offset)?;
@@ -2167,20 +2167,6 @@ impl Registry for HiveRegistryReader {
                 Ok(Box::new(HiveKeysIter { hive, pending }))
             }
         }
-    }
-
-    /// Overrides the default (which delegates to [Registry::values_raw] and extends `out` from
-    /// the resulting `Vec`) to instead drive [Self::values_iter_raw] directly, avoiding that
-    /// intermediate allocation.
-    fn values_raw_into(&self, key: &RawKey, out: &mut Vec<(String, RegValue)>) -> ForensicResult<()> {
-        out.extend(self.values_iter_raw(key)?);
-        Ok(())
-    }
-
-    /// Like [Self::values_raw_into]; see its doc comment for the buffer-reuse rationale.
-    fn keys_raw_into(&self, key: &RawKey, out: &mut Vec<KeyEntry>) -> ForensicResult<()> {
-        out.extend(self.keys_iter_raw(key)?);
-        Ok(())
     }
 }
 

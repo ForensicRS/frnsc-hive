@@ -72,6 +72,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   actual file size before being used to size an allocation.
 - Bumped `edition` to `2024` and `rust-version` to `1.85`, matching forensic-rs 0.14.
 - `Cargo.toml` description no longer refers to the removed `RegistryReader` type.
+- Builds against the current forensic-rs 0.14 API:
+  - key and value names (`KeyEntry::name`, `values_raw` names, `cell::KeyNodeCell::key_name`,
+    `cell::KeyValueCell::value_name`, recovered keys and values) are `RegString`s holding the
+    bytes as stored: Latin-1 for compressed names, UTF-16LE otherwise. A compressed name with a
+    byte above `0x7F` now decodes as its Latin-1 character (`á`) instead of `U+FFFD`, and a
+    malformed UTF-16LE name keeps its bytes and is marked lossy;
+  - `REG_SZ`/`REG_EXPAND_SZ`/`REG_LINK` data are `RegString`s and `REG_MULTI_SZ` a
+    `RegMultiString`, keeping every declared byte. Only the trailing NUL terminators are left out
+    of the text: anything after an embedded NUL (previously cut at the last NUL run, or at the
+    first NUL for `REG_LINK`) now stays in it, and an odd trailing byte marks the string lossy
+    instead of being dropped. Resident (≤ 4-byte) strings decode as UTF-16LE too (previously a
+    UTF-8 guess, which read `"12"` as `"1\02"`). The ASCII branch of `value::decode` (value flags
+    bit 0 clear) keeps its old text;
+  - `values_iter_raw`/`keys_iter_raw` yield `ForensicResult` items: a value whose data cannot be
+    decoded is an `Err` item instead of silently disappearing (`values_raw` still skips it with a
+    `warn!`);
+  - a carved deleted value whose data can no longer be traced back has `value: None`, instead of
+    a placeholder `RegValue::None` indistinguishable from a real `REG_NONE`;
+  - `values_raw_into`/`keys_raw_into` overrides removed (gone from the trait);
+  - `HiveFormatFactory` reports its `version()`.
 
 ### Fixed
 

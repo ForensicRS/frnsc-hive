@@ -13,7 +13,7 @@
 //! [read_cell]: a big-data record reaches the reader as an [HiveCell::Invalid] data cell, and
 //! `reader::value_data` reassembles its segments.
 
-use forensic_rs::prelude::{ByteReader, ForensicError, ForensicResult, FromBytes};
+use forensic_rs::prelude::{ByteReader, ForensicError, ForensicResult, FromBytes, RegString};
 pub const INDEX_LEAF_SIGNATURE: &[u8; 2] = b"li";
 pub const FAST_LEAF_SIGNATURE: &[u8; 2] = b"lf";
 pub const HASH_LEAF_SIGNATURE: &[u8; 2] = b"lh";
@@ -208,8 +208,9 @@ pub struct KeyNodeCell {
     pub key_name_length: u16,
     /// Class name length. In bytes
     pub class_name_length: u16,
-    /// ASCII (extended) string or UTF-16LE string
-    pub key_name: String,
+    /// The name as stored: extended ASCII (Latin-1) when [KEY_COMP_NAME_FLAG] is set, UTF-16LE
+    /// otherwise.
+    pub key_name: RegString,
     pub offset: u64,
 }
 
@@ -220,7 +221,9 @@ pub struct KeyValueCell {
     pub data_offset: u32,
     pub data_type: u32,
     pub flags: u16,
-    pub value_name: String,
+    /// The name as stored: extended ASCII (Latin-1) when [VALUE_COMP_NAME_FLAG] is set, UTF-16LE
+    /// otherwise. Empty for the default value.
+    pub value_name: RegString,
     pub offset: u64,
 }
 #[derive(Debug, Clone)]
@@ -237,14 +240,23 @@ pub struct BigDataCell {
     pub offset: u64,
 }
 
-/// Reads a `len`-byte extended-ASCII (Latin-1, byte value == codepoint) name off `reader`. Kept
-/// as a hand-rolled `from_utf8_lossy`-equivalent rather than [ByteReader::read_ascii_string]
-/// (Latin-1 passthrough, never fails) to preserve today's exact decode behavior (best-effort
-/// UTF-8, only the genuinely-invalid sequences get replaced) — a real correctness question
-/// (which interpretation better matches the format spec) is left for a follow-up, not decided
-/// silently as a side effect of this migration.
-fn read_extended_ascii_name(reader: &mut ByteReader, len: usize) -> ForensicResult<String> {
-    Ok(String::from_utf8_lossy(reader.read_bytes(len)?).to_string())
+/// Reads a `len`-byte extended-ASCII ("compressed") name off `reader`: one byte per character,
+/// Latin-1 (byte value == code point), kept as stored.
+fn read_extended_ascii_name(reader: &mut ByteReader, len: usize) -> ForensicResult<RegString> {
+    Ok(RegString::latin1(reader.read_bytes(len)?))
+}
+
+/// Reads a `len`-byte UTF-16LE name off `reader`, kept as stored. An odd `len` is not a UTF-16LE
+/// name at all and is an error, as before; a malformed one (an unpaired surrogate) keeps its bytes
+/// and is marked lossy.
+fn read_utf16le_name(reader: &mut ByteReader, len: usize) -> ForensicResult<RegString> {
+    if len % 2 != 0 {
+        return Err(ForensicError::registry_cell_error(
+            "name",
+            format!("odd byte length {len} for a UTF-16LE name"),
+        ));
+    }
+    Ok(RegString::utf16le(reader.read_bytes(len)?))
 }
 
 impl FromBytes for IndexLeafCell {
@@ -345,7 +357,7 @@ impl FromBytes for KeyNodeCell {
         let key_name_length = reader.read_u16_le()?;
         let class_name_length = reader.read_u16_le()?;
         let key_name = if flags & KEY_COMP_NAME_FLAG == 0 {
-            reader.read_utf16le_string(key_name_length as usize)?
+            read_utf16le_name(reader, key_name_length as usize)?
         } else {
             read_extended_ascii_name(reader, key_name_length as usize)?
         };
@@ -391,12 +403,12 @@ impl FromBytes for KeyValueCell {
         let _spare = reader.read_u16_le()?;
         let value_name = if name_length != 0 {
             if flags & VALUE_COMP_NAME_FLAG == 0 {
-                reader.read_utf16le_string(name_length as usize)?
+                read_utf16le_name(reader, name_length as usize)?
             } else {
                 read_extended_ascii_name(reader, name_length as usize)?
             }
         } else {
-            String::new()
+            RegString::latin1(Vec::new())
         };
         Ok(KeyValueCell {
             name_length,
@@ -559,6 +571,10 @@ impl InvalidCell {
         String::from_utf16_lossy(&s[..last_zero])
     }
     pub fn into_reg_sz_ascii(&self) -> String {
+        String::from_utf8_lossy(self.reg_sz_ascii_bytes()).to_string()
+    }
+    /// The bytes [Self::into_reg_sz_ascii] decodes: the content up to its last run of NULs.
+    pub(crate) fn reg_sz_ascii_bytes(&self) -> &[u8] {
         let first_zero = match self.content.iter().rev().position(|&v| v == 0) {
             Some(v) => self.content.len() - v,
             None => self.content.len(),
@@ -568,7 +584,7 @@ impl InvalidCell {
             // Every element up to `first_zero` is a null: there is no content to keep.
             None => 0,
         };
-        String::from_utf8_lossy(&self.content[..last_zero]).to_string()
+        &self.content[..last_zero]
     }
     /// Decodes this cell's content as a native-endian `DWORD`. Errors (rather than fabricating a
     /// `0`) when the content isn't exactly 4 bytes — a truncated/corrupt resident value must be
@@ -761,6 +777,36 @@ mod tst {
         let cell = read_key_node_cell(&buf, 7).unwrap();
         assert_eq!("Ñandú", cell.key_name);
         assert_eq!(7, cell.offset);
+    }
+
+    /// Builds a `KeyNodeCell` whose name is exactly `name` (its bytes as stored).
+    fn key_node_with_stored_name(name: &[u8], ascii_name: bool) -> Vec<u8> {
+        let mut buf = build_key_node_bytes("", ascii_name);
+        buf[72..74].copy_from_slice(&(name.len() as u16).to_le_bytes());
+        buf.extend_from_slice(name);
+        buf
+    }
+
+    #[test]
+    fn read_key_node_cell_decodes_a_compressed_name_as_latin1() {
+        let cell = read_key_node_cell(&key_node_with_stored_name(&[b'C', 0xE9, b'u'], true), 0).unwrap();
+        assert_eq!("C\u{e9}u", cell.key_name);
+        assert_eq!(&[b'C', 0xE9, b'u'], cell.key_name.raw());
+        assert!(!cell.key_name.is_lossy());
+    }
+
+    #[test]
+    fn read_key_node_cell_keeps_the_bytes_of_a_malformed_utf16_name() {
+        // An unpaired high surrogate, then 'A'.
+        let stored = [0x00, 0xD8, 0x41, 0x00];
+        let cell = read_key_node_cell(&key_node_with_stored_name(&stored, false), 0).unwrap();
+        assert!(cell.key_name.is_lossy());
+        assert_eq!(&stored, cell.key_name.raw());
+    }
+
+    #[test]
+    fn read_key_node_cell_rejects_an_odd_length_utf16_name() {
+        assert!(read_key_node_cell(&key_node_with_stored_name(b"abc", false), 0).is_err());
     }
 
     // --- read_key_value_cell ---------------------------------------------------------------

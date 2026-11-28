@@ -32,7 +32,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     //    registry: `HKLM\SAM\Domains\Account\Users\Names` lists every local user account by SID
     //    subkey name resolved to a display name.
     let user_names_key = reader.key(r"HKLM\SAM\SAM\Domains\Account\Users\Names")?;
-    let users: Vec<String> = user_names_key.keys()?.into_iter().map(|k| k.name).collect();
+    let users: Vec<String> = user_names_key
+        .keys()?
+        .into_iter()
+        .map(|k| k.name.into_string())
+        .collect();
     println!("Local users found in the SAM fixture: {users:?}");
 
     // 4. Values work the same way. `SAM\Domains\Builtin`'s `F`/`V` values hold binary account

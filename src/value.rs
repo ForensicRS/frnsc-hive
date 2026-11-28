@@ -47,8 +47,8 @@ pub fn decode_utf16_string(data: &[u8]) -> String {
 /// resident or in a cell. `None` for the types decoded elsewhere.
 pub(crate) fn decode_bytes_value(data_type: u32, data: &[u8]) -> Option<RegValue> {
     Some(match data_type {
-        DATA_TYPE_REG_LINK => RegValue::Link(decode_utf16_string(data)),
-        DATA_TYPE_REG_MULTI_SZ => RegValue::MultiSZ(decode_multi_sz(data)),
+        DATA_TYPE_REG_LINK => RegValue::Link(RegString::utf16le_value(data)),
+        DATA_TYPE_REG_MULTI_SZ => RegValue::MultiSZ(RegMultiString::utf16le(data)),
         DATA_TYPE_REG_RESOURCE_LIST => RegValue::ResourceList(data.to_vec()),
         DATA_TYPE_REG_FULL_RESOURCE_DESCRIPTOR => RegValue::FullResourceDescriptor(data.to_vec()),
         DATA_TYPE_REG_RESOURCE_REQUIREMENTS_LIST => RegValue::ResourceRequirementsList(data.to_vec()),
@@ -90,19 +90,8 @@ pub fn decode_resident_value(data_type: u32, data_offset: u32, cached_size: i32)
     match data_type {
         DATA_TYPE_REG_BINARY => RegValue::Binary(data.to_vec()),
         DATA_TYPE_REG_SZ | DATA_TYPE_REG_EXPAND_SZ => {
-            // `data.len().checked_sub(2)` (rather than the unchecked `data.len() - 2`) avoids a
-            // subtract-with-overflow panic when a resident string value's declared size is 0 or 1.
-            let s = match (data.len().checked_sub(2).and_then(|i| data.get(i)), data.last()) {
-                (Some(0), Some(0)) => {
-                    if data.len() == 2 {
-                        String::new()
-                    } else {
-                        String::from_utf16_lossy(&[u16::from_le_bytes([data[0], data[1]])])
-                    }
-                }
-                (Some(_), Some(0)) => String::from_utf8_lossy(&data[..data.len() - 1]).to_string(),
-                _ => String::from_utf8_lossy(data).to_string(),
-            };
+            // REG_SZ data is UTF-16LE: kept as stored, the terminator left out of the text.
+            let s = RegString::utf16le_value(data);
             if data_type == DATA_TYPE_REG_EXPAND_SZ {
                 RegValue::ExpandSZ(s)
             } else {
@@ -138,9 +127,9 @@ pub fn decode(data_type: u32, flags: u16, data: &[u8]) -> ForensicResult<RegValu
         DATA_TYPE_NONE => RegValue::None,
         DATA_TYPE_REG_SZ | DATA_TYPE_REG_EXPAND_SZ => {
             let s = if flags & 1 == 0 {
-                cell.into_reg_sz_ascii()
+                RegString::utf8(cell.reg_sz_ascii_bytes())
             } else {
-                cell.into_reg_sz_extended()
+                RegString::utf16le_value(data)
             };
             if data_type == DATA_TYPE_REG_EXPAND_SZ {
                 RegValue::ExpandSZ(s)
@@ -167,20 +156,25 @@ mod tests {
         s.encode_utf16().flat_map(u16::to_le_bytes).collect()
     }
 
+    /// The text of a string value, and the bytes it keeps.
+    fn text_and_raw(value: RegValue) -> (String, Vec<u8>) {
+        match value {
+            RegValue::SZ(s) | RegValue::ExpandSZ(s) | RegValue::Link(s) => (s.to_string(), s.raw().to_vec()),
+            other => panic!("not a string value: {other:?}"),
+        }
+    }
+
     #[test]
     fn decodes_each_type_from_its_bytes() {
-        assert_eq!(
-            decode(DATA_TYPE_REG_SZ, 1, &utf16("abc\0")).unwrap(),
-            RegValue::SZ("abc".into())
-        );
-        assert_eq!(
-            decode(DATA_TYPE_REG_SZ, 0, b"abc\0").unwrap(),
-            RegValue::SZ("abc".into())
-        );
-        assert_eq!(
-            decode(DATA_TYPE_REG_EXPAND_SZ, 1, &utf16("%x%\0")).unwrap(),
-            RegValue::ExpandSZ("%x%".into())
-        );
+        let sz = decode(DATA_TYPE_REG_SZ, 1, &utf16("abc\0")).unwrap();
+        assert!(matches!(sz, RegValue::SZ(_)));
+        assert_eq!(text_and_raw(sz), ("abc".into(), utf16("abc\0")));
+        let ascii = decode(DATA_TYPE_REG_SZ, 0, b"abc\0").unwrap();
+        assert!(matches!(ascii, RegValue::SZ(_)));
+        assert_eq!(text_and_raw(ascii).0, "abc");
+        let expand = decode(DATA_TYPE_REG_EXPAND_SZ, 1, &utf16("%x%\0")).unwrap();
+        assert!(matches!(expand, RegValue::ExpandSZ(_)));
+        assert_eq!(text_and_raw(expand).0, "%x%");
         assert_eq!(
             decode(DATA_TYPE_REG_DWORD, 0, &[1, 0, 0, 0]).unwrap(),
             RegValue::DWord(1)
@@ -199,7 +193,7 @@ mod tests {
         );
         assert_eq!(
             decode(DATA_TYPE_REG_MULTI_SZ, 0, &utf16("a\0b\0\0")).unwrap(),
-            RegValue::MultiSZ(vec!["a".into(), "b".into()])
+            RegValue::MultiSZ(RegMultiString::from_strings(["a", "b"]))
         );
         assert_eq!(decode(DATA_TYPE_NONE, 0, &[1]).unwrap(), RegValue::None);
         assert_eq!(
@@ -208,6 +202,44 @@ mod tests {
                 ty: 0x1234,
                 data: vec![1, 2]
             }
+        );
+    }
+
+    /// String data keeps every stored byte: whatever follows an embedded NUL stays in the text
+    /// (it is data, and a place to hide it), and a malformed string is marked lossy.
+    #[test]
+    fn string_data_keeps_its_stored_bytes() {
+        let stored = utf16("C:\\a.exe\0hidden\0");
+        let (text, raw) = text_and_raw(decode(DATA_TYPE_REG_SZ, 1, &stored).unwrap());
+        assert_eq!(text, "C:\\a.exe\0hidden");
+        assert_eq!(raw, stored);
+
+        let link = utf16("\\Registry\\Machine\0junk");
+        let (text, raw) = text_and_raw(decode(DATA_TYPE_REG_LINK, 1, &link).unwrap());
+        assert_eq!(text, "\\Registry\\Machine\0junk");
+        assert_eq!(raw, link);
+
+        let mut odd = utf16("Hi\0");
+        odd.push(0xAA);
+        let RegValue::SZ(s) = decode(DATA_TYPE_REG_SZ, 1, &odd).unwrap() else {
+            panic!("REG_SZ");
+        };
+        assert!(s.is_lossy());
+        assert_eq!(s.raw(), &odd[..]);
+    }
+
+    #[test]
+    fn resident_strings_are_utf16() {
+        // One character and its terminator, stored in the four bytes of `data_offset`.
+        let data_offset = u32::from_le_bytes([b'7', 0, 0, 0]);
+        let (text, raw) = text_and_raw(decode_resident_value(DATA_TYPE_REG_SZ, data_offset, i32::MIN + 4));
+        assert_eq!(text, "7");
+        assert_eq!(raw, [b'7', 0, 0, 0]);
+        // Two characters, no terminator.
+        let data_offset = u32::from_le_bytes([b'1', 0, b'2', 0]);
+        assert_eq!(
+            text_and_raw(decode_resident_value(DATA_TYPE_REG_SZ, data_offset, i32::MIN + 4)).0,
+            "12"
         );
     }
 

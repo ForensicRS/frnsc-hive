@@ -44,9 +44,9 @@
 //!   it, so this crate deliberately does not attempt it.
 //! - A deleted value's data is decoded confidently when resident (stored inline in the `vk` cell
 //!   itself) or when its non-resident data cell still parses as a structurally valid `Invalid`
-//!   cell; otherwise the value's *existence* and *name* are still reported, with
-//!   [forensic_rs::prelude::RegValue::None] standing in for data that can no longer be safely
-//!   attributed — never a guess at what the data might have been.
+//!   cell; otherwise the value's *existence* and *name* are still reported, with no data
+//!   ([RecoveredValue::value] is `None`) — never a guess at what the data might have been, and
+//!   never a placeholder that reads like a real `REG_NONE`.
 
 use forensic_rs::prelude::*;
 
@@ -165,17 +165,17 @@ fn is_plausible_key_value(kv: &KeyValueCell) -> bool {
 /// from unrelated nearby bytes — see this module's doc comment on [RecoveredKey::parent_hint].
 fn resolve_parent_hint(hive: &mut HiveFiles, parent_offset: u32) -> Option<String> {
     match hive.get_cell_at_offset(parent_offset as u64) {
-        Ok(HiveCell::KeyNode(kn)) => Some(kn.key_name.clone()),
+        Ok(HiveCell::KeyNode(kn)) => Some(kn.key_name.to_string()),
         _ => None,
     }
 }
 
 /// Decodes a recovered value's data confidently when resident, or when its non-resident data
-/// cell still resolves to a structurally valid `Invalid` cell; otherwise returns
-/// [RegValue::None] rather than attributing data that can no longer be safely traced back to
-/// this value. See this module's doc comment on data-recovery limitations.
-fn decode_recovered_value(hive: &mut HiveFiles, kv: &KeyValueCell) -> RegValue {
-    decode_value_cell(hive, kv.data_type, kv.data_offset, kv.data_size, kv.flags).unwrap_or(RegValue::None)
+/// cell still resolves to a structurally valid `Invalid` cell; otherwise returns `None` rather
+/// than attributing data that can no longer be safely traced back to this value. See this
+/// module's doc comment on data-recovery limitations.
+fn decode_recovered_value(hive: &mut HiveFiles, kv: &KeyValueCell) -> Option<RegValue> {
+    decode_value_cell(hive, kv.data_type, kv.data_offset, kv.data_size, kv.flags).ok()
 }
 
 /// Carves every deleted key this hive's unallocated cells still hold plausible remains of. See

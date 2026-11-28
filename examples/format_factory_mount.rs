@@ -42,7 +42,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     //    other `Registry` this crate hands back.
     let registry = mounted.as_registry().expect("we asked for MountKind::Registry");
     let user_names_key = registry.key(r"HKLM\SAM\SAM\Domains\Account\Users\Names")?;
-    let users: Vec<String> = user_names_key.keys()?.into_iter().map(|k| k.name).collect();
+    let users: Vec<String> = user_names_key
+        .keys()?
+        .into_iter()
+        .map(|k| k.name.into_string())
+        .collect();
     println!("Mounted SAM via HiveFormatFactory; local users found: {users:?}");
 
     Ok(())

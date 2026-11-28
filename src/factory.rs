@@ -72,6 +72,10 @@ impl HiveFormatFactory {
 }
 
 impl FormatFactory for HiveFormatFactory {
+    fn version(&self) -> &str {
+        env!("CARGO_PKG_VERSION")
+    }
+
     fn name(&self) -> &'static str {
         "frnsc-hive"
     }
@@ -167,7 +171,7 @@ mod tst {
         locator: &'a EvidenceLocator,
         limits: &'a Limits,
         spill: &'a MemorySpillStore,
-        cancellation: &'a forensic_rs::bridge::CancellationToken,
+        cancellation: &'a forensic_rs::core::cancel::CancellationToken,
     ) -> MountContext<'a> {
         MountContext::new(fs, locator, limits, 0, spill, None, cancellation)
     }
@@ -179,7 +183,7 @@ mod tst {
         let locator = EvidenceLocator::root().push(LocatorSegment::Path(FPathBuf::new()));
         let limits = Limits::default();
         let spill = MemorySpillStore::default();
-        let cancellation = forensic_rs::bridge::CancellationToken::default();
+        let cancellation = forensic_rs::core::cancel::CancellationToken::default();
         let ctx = probe_ctx(&fs, &locator, &limits, &spill, &cancellation);
 
         let factory = HiveFormatFactory::new();
@@ -201,7 +205,7 @@ mod tst {
         let locator = EvidenceLocator::root();
         let limits = Limits::default();
         let spill = MemorySpillStore::default();
-        let cancellation = forensic_rs::bridge::CancellationToken::default();
+        let cancellation = forensic_rs::core::cancel::CancellationToken::default();
         let ctx = probe_ctx(&mem_fs, &locator, &limits, &spill, &cancellation);
 
         let factory = HiveFormatFactory::new();
@@ -223,7 +227,7 @@ mod tst {
         let locator = EvidenceLocator::root().push(LocatorSegment::Path(FPathBuf::from(sam_path)));
         let limits = Limits::default();
         let spill = MemorySpillStore::default();
-        let cancellation = forensic_rs::bridge::CancellationToken::default();
+        let cancellation = forensic_rs::core::cancel::CancellationToken::default();
         let ctx = probe_ctx(&fs, &locator, &limits, &spill, &cancellation);
 
         let factory = HiveFormatFactory::new();
@@ -232,7 +236,12 @@ mod tst {
 
         // Reachable the same way a directly-constructed HiveRegistryReader would expose it.
         let names_key = registry.key(r"HKLM\SAM\SAM\Domains\Account\Users\Names").unwrap();
-        let users: Vec<String> = names_key.keys().unwrap().into_iter().map(|k| k.name).collect();
+        let users: Vec<String> = names_key
+            .keys()
+            .unwrap()
+            .into_iter()
+            .map(|k| k.name.into_string())
+            .collect();
         assert_eq!("Administrador", users[0]);
     }
 }

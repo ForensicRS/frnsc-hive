@@ -44,7 +44,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     let acpi = reader.key(r"HKLM\HARDWARE\ACPI")?;
-    let subkeys: Vec<String> = acpi.keys()?.into_iter().map(|k| k.name).collect();
+    let subkeys: Vec<String> = acpi.keys()?.into_iter().map(|k| k.name.into_string()).collect();
     println!("HKLM\\HARDWARE\\ACPI subkeys: {subkeys:?}");
     for name in &subkeys {
         let subkey = acpi.open(name)?;
