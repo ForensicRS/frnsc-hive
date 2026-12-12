@@ -113,6 +113,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     holds.
 - `keys()` dropped every subkey of a key whose `ri` index pointed to `lf`/`lh` lists, the layout
   Windows writes for keys with many subkeys. `keys_iter()` was not affected.
+- The cell cache never evicted once its read counter grew past its entries' average age (it
+  compared an absolute count with a distance), so it grew without bound and every insert rescanned
+  it all: walking a 12 MB SYSTEM hive's keys and values took about 300 s, and memory grew with the
+  hive. It is now a least-recently-used cache of at most 2,048 cells (pinned first-bin cells
+  aside); the same walk takes under half a second at 46 MB peak.
 
 - `log::read_log_entries` rejected every `HvLE` entry longer than one 512-byte sector — i.e. any
   entry carrying a dirty page — as malformed, because it only asked for more bytes while fewer than
