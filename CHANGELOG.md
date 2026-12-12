@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- A cargo-fuzz target, `hive_reader` (`fuzz/`), over the public reader: open, a bounded walk,
+  fixed-path lookups and deleted-cell carving. See `AGENTS.md` for how to run it.
 - Users' class hives: `UsrClass.dat` is loaded next to each `NTUSER.DAT` as `HKU\<sid>_Classes`
   (from `<ProfileImagePath>\AppData\Local\Microsoft\Windows` through `ProfileList`, or found by
   name as `discovery::HiveCandidates::classes`, then `HKU\<label>_Classes` when no SID maps it),

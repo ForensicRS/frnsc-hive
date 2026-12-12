@@ -70,3 +70,20 @@ offset (or, for `HiveKind::Cached`, an id into `cached_keys`); next 6 bits are a
 - The sibling `../forensic-rs` checkout, patched in via `.cargo/config.toml`'s
   `[patch.crates-io]` (gitignored — dev-only), is required to build against an unreleased
   forensic-rs API. CI builds against the published `forensic-rs` crate instead.
+
+## Fuzzing
+
+`fuzz/` holds a cargo-fuzz target, `hive_reader`: a hostile hive opened, walked (bounded),
+looked up by fixed paths and carved through the public reader. A timeout or an out-of-memory
+report is a finding, like a crash: `-timeout` and `-malloc_limit_mb` are part of the run.
+
+```bash
+mkdir -p fuzz/corpus/hive_reader && cp artifacts/C/Windows/System32/Config/{SAM,SECURITY} \
+  artifacts/C/Users/SuperSecretAdmin/NTUSER.DAT fuzz/corpus/hive_reader/
+cargo +nightly fuzz run hive_reader fuzz/corpus/hive_reader -- -timeout=10 \
+  -rss_limit_mb=2048 -malloc_limit_mb=1024 -max_len=1048576
+```
+
+Never seed it with a case hive: crash inputs land in `fuzz/artifacts/` and carry the seed's
+bytes. Turn each finding into a synthetic unit test (`reader_tst.rs` builds hives cell by cell)
+before fixing it.

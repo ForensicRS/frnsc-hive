@@ -1,0 +1,25 @@
+[package]
+name = "frnsc-hive-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+# Not part of the parent package's build: `cargo +nightly fuzz run <target>` from the repo root.
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+forensic-rs = "0.14"
+
+[dependencies.frnsc-hive]
+path = ".."
+
+[[bin]]
+name = "hive_reader"
+path = "fuzz_targets/hive_reader.rs"
+test = false
+doc = false
+bench = false
