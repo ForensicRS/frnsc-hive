@@ -95,6 +95,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Hostile hives no longer hang or abort the reader (found by the 0.14 review and the new
+  `hive_reader` fuzz target):
+  - a cell size of 0 made the bin walk spin forever (`hive::read_cells`); a cell size under 8 or
+    not a multiple of 8 now stops that bin's walk with an `IntegrityIssue` finding, keeping the
+    cells read so far;
+  - a path lookup looped forever when an `lh` entry's hash matched a different key's name, which
+    happens on unmodified hives (`Services\TcpJ+` against `Tcpip`), so any key with registry
+    write could blind fixed-path lookups. The lookup also backtracked across levels and could
+    return a sibling: `A\B` resolved to the top-level `B` when `A` had no child `B`. The lookup now
+    searches one level at a time and compares every entry's full name, so neither a hash collision
+    nor a corrupted hash or hint hides a key;
+  - a subkeys list that names itself or an enclosing list (`li`/`ri`) grew `keys()` without end
+    and looped `keys_iter()`; each list cell is now expanded once;
+  - declared subkey, value and big-data counts, a hive bin's size and a cell's size reserved
+    memory before anything was read (up to hundreds of GB); reads are now bounded by what the file
+    holds.
+- `keys()` dropped every subkey of a key whose `ri` index pointed to `lf`/`lh` lists, the layout
+  Windows writes for keys with many subkeys. `keys_iter()` was not affected.
+
 - `log::read_log_entries` rejected every `HvLE` entry longer than one 512-byte sector — i.e. any
   entry carrying a dirty page — as malformed, because it only asked for more bytes while fewer than
   512 had been read. Real `.LOG1`/`.LOG2` files therefore never replayed. An entry is now read

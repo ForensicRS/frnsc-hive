@@ -26,14 +26,14 @@
 //! the crate README for the current feature-completeness caveats.
 
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{Arc, Mutex, MutexGuard},
 };
 
 use forensic_rs::prelude::*;
 
 use crate::{
-    cell::{HashLeafCell, HiveCell, KeyNodeCell, peek_cell, read_cell},
+    cell::{HiveCell, KeyNodeCell, peek_cell, read_cell},
     cell_cache::CellCache,
     consts::{HIVE_BASE_BLOCK_SIZE, ROOT_CELL_OFFSET},
     hive::{BaseBlock, read_base_block, read_cells, read_hive_bin_at_file_position},
@@ -744,7 +744,7 @@ fn value_data(hive: &mut HiveFiles, data_type: u32, data_offset: u32, data_size:
             format!("segment list at offset={list_offset} holds fewer than {segments} entries"),
         )
     })?;
-    let mut out = Vec::with_capacity(size);
+    let mut out = Vec::with_capacity(size.min(segments * BIG_DATA_SEGMENT_SIZE));
     for segment_offset in parse_offsets_list(list)? {
         if out.len() >= size {
             break;
@@ -781,7 +781,7 @@ fn read_value_from_hive(hive: &mut HiveFiles, offset: u64, value_name: &str) -> 
     };
     let key_values_list_offset = kn.key_values_list_offset;
     let number_key_values = kn.number_key_values;
-    let mut offsets = Vec::with_capacity(number_key_values as usize);
+    let mut offsets = Vec::with_capacity(reserve_for(number_key_values));
     // A key with no values has no values list: its offset is unset (0xFFFFFFFF), not a cell.
     if number_key_values > 0 {
         let values_cell_list = hive.get_cell_at_offset(key_values_list_offset as u64)?;
@@ -839,7 +839,7 @@ fn values_from_hive(hive: &mut HiveFiles, offset: u64) -> ForensicResult<Vec<(Re
     };
     let key_values_list_offset = key_node.key_values_list_offset;
     let number_key_values = key_node.number_key_values;
-    let mut offsets = Vec::with_capacity(number_key_values as usize);
+    let mut offsets = Vec::with_capacity(reserve_for(number_key_values));
     // A key with no values has no values list: its offset is unset (0xFFFFFFFF), not a cell.
     if number_key_values > 0 {
         let values_cell_list = hive.get_cell_at_offset(key_values_list_offset as u64)?;
@@ -879,6 +879,96 @@ fn values_from_hive(hive: &mut HiveFiles, offset: u64) -> ForensicResult<Vec<(Re
     Ok(results)
 }
 
+/// A capacity to reserve for `declared` items counted by a hive field. The field is untrusted:
+/// reserve at most this many and let the vector grow with what is really there.
+const MAX_RESERVED_ITEMS: usize = 1024;
+
+fn reserve_for(declared: u32) -> usize {
+    (declared as usize).min(MAX_RESERVED_ITEMS)
+}
+
+/// What a subkeys list stores beside a key-node offset to speed up lookups.
+enum ListHint {
+    /// An `lh` entry: the hash of the name.
+    Hash(u32),
+    /// An `lf` entry: the first characters of the name.
+    Prefix(String),
+    /// An `li` entry: nothing.
+    None,
+}
+
+/// The key-node offsets a subkeys list holds, in list order, each with its lookup hint. An `lf`,
+/// `lh` or `li` list holds key nodes; an `ri` holds further lists (Windows writes one level, but
+/// deeper nesting is followed too). Each list cell is read at most once, so a list that names
+/// itself or an enclosing list ends instead of looping. The top list must be a list cell; a
+/// nested entry that isn't readable or isn't a list is skipped.
+fn subkey_entries(hive: &mut HiveFiles, list_offset: u32) -> ForensicResult<Vec<(u32, ListHint)>> {
+    let mut entries = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut stack = vec![list_offset];
+    while let Some(list) = stack.pop() {
+        if !seen.insert(list) {
+            continue;
+        }
+        let top = list == list_offset;
+        let cell = match hive.get_cell_at_offset(list as u64) {
+            Ok(cell) => cell,
+            Err(e) if top => return Err(e),
+            Err(e) => {
+                warn!("skipping subkeys list at offset={}: {:?}", list, e);
+                continue;
+            }
+        };
+        match cell {
+            HiveCell::HashLeaf(v) => entries.extend(v.elements.iter().map(|e| (e.offset, ListHint::Hash(e.name_hash)))),
+            HiveCell::FastLeaf(v) => entries.extend(
+                v.elements
+                    .iter()
+                    .map(|e| (e.offset, ListHint::Prefix(e.name_hint.clone()))),
+            ),
+            HiveCell::IndexLeaf(v) => entries.extend(v.elements.iter().map(|e| (e.offset, ListHint::None))),
+            HiveCell::IndexRoot(v) => stack.extend(v.elements.iter().rev().map(|e| e.subkeys_list_offset)),
+            _ if top => {
+                return Err(ForensicError::registry_cell_structure_error(
+                    "subkeys_list",
+                    list as u64,
+                    "leaf/index cell",
+                ));
+            }
+            _ => warn!("skipping a non-list cell at offset={} in a subkeys list", list),
+        }
+    }
+    Ok(entries)
+}
+
+/// The offset of the subkey named `name` (compared like Windows: case-insensitively) in the
+/// subkeys list at `list_offset`, if there is one. The entries whose stored hash or hint agrees
+/// with `name` are checked first, the way Windows looks a key up; only when none of them is the
+/// key are the other entries checked, by their full names. A collision, or a hash or hint that
+/// is wrong, costs a full scan but never hides a key that is there.
+fn find_child(hive: &mut HiveFiles, list_offset: u32, name: &str) -> ForensicResult<Option<u64>> {
+    let entries = subkey_entries(hive, list_offset)?;
+    let hash = crate::cell::HashLeafCell::hash_name(name);
+    let hinted = |hint: &ListHint| match hint {
+        ListHint::Hash(h) => *h == hash,
+        ListHint::Prefix(p) => name.get(..p.len()).is_some_and(|prefix| key_names_match(prefix, p)),
+        ListHint::None => true,
+    };
+    for want_hinted in [true, false] {
+        for (offset, hint) in &entries {
+            if hinted(hint) != want_hinted {
+                continue;
+            }
+            if let Ok(HiveCell::KeyNode(kn)) = hive.get_cell_at_offset(*offset as u64) {
+                if key_names_match(&kn.key_name, name) {
+                    return Ok(Some(*offset as u64));
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
 fn keys_from_hive(hive: &mut HiveFiles, offset: u64) -> ForensicResult<Vec<KeyEntry>> {
     let cell = hive.get_cell_at_offset(offset)?;
     let key_node = match cell {
@@ -890,47 +980,23 @@ fn keys_from_hive(hive: &mut HiveFiles, offset: u64) -> ForensicResult<Vec<KeyEn
         }
     };
     let subkeys_list_offset = key_node.subkeys_list_offset;
-    let number_subkeys = key_node.number_subkeys;
-    if number_subkeys == 0 {
+    if key_node.number_subkeys == 0 {
         let mut subkeys = Vec::new();
         hive.merge_mounted_children(offset, &mut subkeys);
         return Ok(subkeys);
     }
-    let mut offsets: Vec<u32> = match hive.get_cell_at_offset(subkeys_list_offset as u64)? {
-        HiveCell::HashLeaf(v) => v.elements.iter().map(|v| v.offset).collect(),
-        HiveCell::FastLeaf(v) => v.elements.iter().map(|v| v.offset).collect(),
-        HiveCell::IndexLeaf(v) => v.elements.iter().map(|v| v.offset).collect(),
-        HiveCell::IndexRoot(v) => v.elements.iter().map(|v| v.subkeys_list_offset).collect(),
-        _ => {
-            return Err(ForensicError::registry_cell_structure_error(
-                "subkeys_list",
-                subkeys_list_offset as u64,
-                "leaf/index cell",
-            ));
-        }
-    };
-    let mut subkeys = Vec::with_capacity(number_subkeys as usize);
-    let mut pos = 0;
-    while pos < offsets.len() {
-        let offset = offsets[pos];
-        let cell = match hive.get_cell_at_offset(offset as u64) {
-            Ok(v) => v,
-            Err(e) => {
-                warn!("Error loading cell at offset={}: {:?}", offset, e);
-                pos += 1;
-                continue;
-            }
-        };
-        match cell {
-            HiveCell::KeyNode(v) => subkeys.push(KeyEntry::new(
+    let entries = subkey_entries(hive, subkeys_list_offset)?;
+    let mut subkeys = Vec::with_capacity(entries.len());
+    for (offset, _) in entries {
+        match hive.get_cell_at_offset(offset as u64) {
+            Ok(HiveCell::KeyNode(v)) => subkeys.push(KeyEntry::new(
                 v.key_name.clone(),
                 Some(ForensicTimestamp::from_win_filetime(v.last_written_timestamp)),
                 true,
             )),
-            HiveCell::IndexLeaf(v) => offsets.extend(v.elements.iter().map(|e| e.offset)),
-            _ => {}
+            Ok(_) => {}
+            Err(e) => warn!("Error loading cell at offset={}: {:?}", offset, e),
         }
-        pos += 1;
     }
     hive.merge_mounted_children(offset, &mut subkeys);
     Ok(subkeys)
@@ -1059,6 +1125,9 @@ impl HiveOffset {
 pub struct HiveKeysIter<'a> {
     hive: MutexGuard<'a, HiveFiles>,
     pending: VecDeque<u32>,
+    /// The list cells already expanded: a list that names itself or an enclosing list is not
+    /// expanded again, so the walk ends.
+    seen_lists: BTreeSet<u32>,
 }
 impl<'a> Iterator for HiveKeysIter<'a> {
     type Item = ForensicResult<KeyEntry>;
@@ -1081,6 +1150,14 @@ impl<'a> Iterator for HiveKeysIter<'a> {
                         Some(ForensicTimestamp::from_win_filetime(v.last_written_timestamp)),
                         true,
                     )));
+                }
+                HiveCell::HashLeaf(_) | HiveCell::FastLeaf(_) | HiveCell::IndexLeaf(_) | HiveCell::IndexRoot(_)
+                    if !self.seen_lists.insert(offset) =>
+                {
+                    warn!(
+                        "subkeys list at offset={} is referenced again: not expanded twice",
+                        offset
+                    );
                 }
                 HiveCell::HashLeaf(v) => self.pending.extend(v.elements.iter().map(|e| e.offset)),
                 HiveCell::FastLeaf(v) => self.pending.extend(v.elements.iter().map(|e| e.offset)),
@@ -1552,170 +1629,31 @@ impl HiveFiles {
     /// passed through as a single segment.
     fn resolve_path_from_offset<'a>(
         &mut self,
-        mut path_separator: impl Iterator<Item = &'a str>,
+        path_separator: impl Iterator<Item = &'a str>,
         offset: u64,
     ) -> ForensicResult<u64> {
-        let root_cell = match self.get_cell_at_offset(offset)? {
-            HiveCell::KeyNode(kn) => kn,
-            _ => {
-                return Err(ForensicError::registry_cell_structure_error(
-                    "key_node", offset, "KeyNode",
-                ));
-            }
-        };
-        let subkeys_offset = root_cell.subkeys_list_offset;
-        let n_subkeys = root_cell.number_subkeys;
-        let _n_key_val = root_cell.number_key_values;
-        let first = match path_separator.next() {
-            Some(v) => v,
-            None => return Ok(ROOT_CELL_OFFSET), // Root Cell
-        };
-        if n_subkeys == 0 {
-            return Err(ForensicError::registry_key_not_found(
-                PredefinedHive::LocalMachine,
-                Some(first.into()),
-            ));
-        }
-        let mut next_offset = subkeys_offset;
-        let mut subkey_last_index = 0;
-        let mut actual_path = first;
-        let mut offset_path = Vec::with_capacity(32);
-        'out: loop {
-            match self.get_cell_at_offset(next_offset as u64)? {
-                HiveCell::HashLeaf(hl) => {
-                    subkey_last_index = 0;
-                    let path_hash = HashLeafCell::hash_name(actual_path);
-                    for el in &hl.elements {
-                        if path_hash == el.name_hash {
-                            offset_path.push((next_offset, 0));
-                            next_offset = el.offset;
-                            continue 'out;
-                        }
-                    }
-                    let (last_offset, counter) = match offset_path.pop() {
-                        Some(v) => v,
-                        None => {
-                            return Err(ForensicError::registry_key_not_found(
-                                PredefinedHive::LocalMachine,
-                                Some(actual_path.into()),
-                            ));
-                        }
-                    };
-                    next_offset = last_offset;
-                    subkey_last_index = counter + 1;
-                }
-                HiveCell::KeyNode(kn) => {
-                    if subkey_last_index > 0 {
-                        return Err(ForensicError::registry_key_not_found(
-                            PredefinedHive::LocalMachine,
-                            Some(actual_path.into()),
-                        ));
-                    }
-                    if !key_names_match(&kn.key_name, actual_path) {
-                        let (last_offset, counter) = match offset_path.pop() {
-                            Some(v) => v,
-                            None => {
-                                return Err(ForensicError::registry_key_not_found(
-                                    PredefinedHive::LocalMachine,
-                                    Some(actual_path.into()),
-                                ));
-                            }
-                        };
-                        next_offset = last_offset;
-                        subkey_last_index = counter + 1;
-                        continue;
-                    }
-                    match path_separator.next() {
-                        // A key with no subkeys has no subkeys list (its offset is unset), so a
-                        // child of it doesn't exist: not found, not a cell error.
-                        Some(v) if kn.number_subkeys == 0 => {
-                            return Err(ForensicError::registry_key_not_found(
-                                PredefinedHive::LocalMachine,
-                                Some(v.into()),
-                            ));
-                        }
-                        Some(v) => {
-                            actual_path = v;
-                            next_offset = kn.subkeys_list_offset;
-                        }
-                        None => break,
-                    }
-                }
-                HiveCell::FastLeaf(fl) => {
-                    let mut i = subkey_last_index;
-                    for el in fl.elements.iter().skip(i) {
-                        if actual_path
-                            .get(..el.name_hint.len())
-                            .is_some_and(|prefix| key_names_match(prefix, &el.name_hint))
-                        {
-                            offset_path.push((next_offset, i));
-                            subkey_last_index = 0;
-                            next_offset = el.offset;
-                            continue 'out;
-                        }
-                        i += 1;
-                    }
-                    let (last_offset, counter) = match offset_path.pop() {
-                        Some(v) => v,
-                        None => {
-                            return Err(ForensicError::registry_key_not_found(
-                                PredefinedHive::LocalMachine,
-                                Some(actual_path.into()),
-                            ));
-                        }
-                    };
-                    next_offset = last_offset;
-                    subkey_last_index = counter + 1;
-                }
-                HiveCell::IndexRoot(ir) => {
-                    let i = subkey_last_index;
-                    if let Some(el) = ir.elements.get(i) {
-                        offset_path.push((next_offset, i));
-                        subkey_last_index = 0;
-                        next_offset = el.subkeys_list_offset;
-                        continue 'out;
-                    }
-                    let (last_offset, counter) = match offset_path.pop() {
-                        Some(v) => v,
-                        None => {
-                            return Err(ForensicError::registry_key_not_found(
-                                PredefinedHive::LocalMachine,
-                                Some(actual_path.into()),
-                            ));
-                        }
-                    };
-                    next_offset = last_offset;
-                    subkey_last_index = counter + 1;
-                }
-                HiveCell::IndexLeaf(il) => {
-                    let i = subkey_last_index;
-                    if let Some(el) = il.elements.get(i) {
-                        offset_path.push((next_offset, i));
-                        subkey_last_index = 0;
-                        next_offset = el.offset;
-                        continue 'out;
-                    }
-                    let (last_offset, counter) = match offset_path.pop() {
-                        Some(v) => v,
-                        None => {
-                            return Err(ForensicError::registry_key_not_found(
-                                PredefinedHive::LocalMachine,
-                                Some(actual_path.into()),
-                            ));
-                        }
-                    };
-                    next_offset = last_offset;
-                    subkey_last_index = counter + 1;
-                }
+        let mut current = offset;
+        for segment in path_separator {
+            let (number_subkeys, subkeys_list_offset) = match self.get_cell_at_offset(current)? {
+                HiveCell::KeyNode(kn) => (kn.number_subkeys, kn.subkeys_list_offset),
                 _ => {
-                    return Err(ForensicError::registry_key_not_found(
-                        PredefinedHive::LocalMachine,
-                        Some(actual_path.into()),
+                    return Err(ForensicError::registry_cell_structure_error(
+                        "key_node", current, "KeyNode",
                     ));
                 }
             };
+            // A key with no subkeys has no subkeys list (its offset is unset), so a child of it
+            // doesn't exist: not found, not a cell error.
+            let child = if number_subkeys == 0 {
+                None
+            } else {
+                find_child(self, subkeys_list_offset, segment)?
+            };
+            current = child.ok_or_else(|| {
+                ForensicError::registry_key_not_found(PredefinedHive::LocalMachine, Some(segment.into()))
+            })?;
         }
-        Ok(next_offset as u64)
+        Ok(current)
     }
     pub fn open_key(&mut self, key_name: &str) -> ForensicResult<HiveOffset> {
         self.open_key_from_offset(key_name, ROOT_CELL_OFFSET as i64)
@@ -1753,26 +1691,40 @@ impl HiveFiles {
         }
         self.primary
             .seek(std::io::SeekFrom::Start(self.hive_bins_data_offset() + offset))?;
-        let mut readed = self.primary.read(&mut self.buffer)?;
+        let readed = self.primary.read(&mut self.buffer)?;
         let cell_size = peek_cell(&self.buffer[0..readed]);
         if cell_size > readed {
             // `u32 as usize` never truncates on any platform this crate targets (usize is at
             // least 32 bits) — unlike `try_into().unwrap_or_default()`, it can't silently
             // collapse a legitimate `hive_bins_data_size` down to 0 and make every cell look
             // oversized.
-            if cell_size > self.base_block.hive_bins_data_size as usize {
+            if cell_size > (self.base_block.hive_bins_data_size as usize).saturating_sub(offset as usize) {
                 return Err(ForensicError::registry_cell_error(
                     "cell",
                     format!("invalid cell size {cell_size} at offset {offset}"),
                 ));
             }
-            if cell_size > self.buffer.len() {
-                self.buffer = vec![0; ((cell_size / 1024) + 1) * 1024];
-            }
+            // Both sizes come from the file: read what is really there instead of reserving the
+            // declared size first, so a corrupt size costs at most the file's own length.
             self.primary
                 .seek(std::io::SeekFrom::Start(self.hive_bins_data_offset() + offset))?;
-            self.primary.read_exact(&mut self.buffer[0..cell_size])?;
-            readed = cell_size;
+            let mut cell_bytes = Vec::new();
+            std::io::Read::read_to_end(
+                &mut std::io::Read::take(&mut *self.primary, cell_size as u64),
+                &mut cell_bytes,
+            )?;
+            if cell_bytes.len() < cell_size {
+                return Err(ForensicError::registry_cell_error(
+                    "cell",
+                    format!(
+                        "cell at offset {offset} declares {cell_size} bytes, the file holds {}",
+                        cell_bytes.len()
+                    ),
+                ));
+            }
+            let cell = read_cell(&cell_bytes, offset)?;
+            self.cell_cache.insert(cell);
+            return self.cached_cell_or_missing(offset);
         }
         let cell = read_cell(&self.buffer[0..readed], offset)?;
         self.cell_cache.insert(cell);
@@ -2115,7 +2067,7 @@ impl Registry for HiveRegistryReader {
                 };
                 let key_values_list_offset = key_node.key_values_list_offset;
                 let number_key_values = key_node.number_key_values;
-                let mut pending = VecDeque::with_capacity(number_key_values as usize);
+                let mut pending = VecDeque::with_capacity(reserve_for(number_key_values));
                 if number_key_values > 0 {
                     let values_cell_list = hive.get_cell_at_offset(key_values_list_offset as u64)?;
                     if let HiveCell::Invalid(ic) = values_cell_list {
@@ -2164,7 +2116,11 @@ impl Registry for HiveRegistryReader {
                 if number_subkeys > 0 {
                     pending.push_back(subkeys_list_offset);
                 }
-                Ok(Box::new(HiveKeysIter { hive, pending }))
+                Ok(Box::new(HiveKeysIter {
+                    hive,
+                    pending,
+                    seen_lists: BTreeSet::new(),
+                }))
             }
         }
     }

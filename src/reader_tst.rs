@@ -1010,3 +1010,227 @@ fn multi_sz_drops_the_terminators_and_keeps_inner_empty_strings() {
         "\\Registry\\Machine"
     );
 }
+
+// --- Hostile structure: lookups and subkey walks must end, and find what is there ----------------
+//
+// Each synthetic hive below lays its cells out in fixed 128-byte slots, so a cell can name another
+// by slot before both exist. Slot 0 is the root key.
+
+const SLOT: usize = 128;
+
+fn slot(i: usize) -> u32 {
+    (ROOT_CELL_OFFSET as usize + SLOT * i) as u32
+}
+
+fn slot_cell(content: &[u8]) -> Vec<u8> {
+    assert!(content.len() + 4 <= SLOT, "cell content too large for a slot");
+    let mut buf = (-(SLOT as i32)).to_le_bytes().to_vec();
+    buf.extend_from_slice(content);
+    buf.resize(SLOT, 0);
+    buf
+}
+
+/// An `nk` with `subkeys` subkeys in the list at `list`.
+fn key_with_subkeys(name: &str, subkeys: u32, list: u32) -> Vec<u8> {
+    let mut content = key_node_content(name, 0, 0xFFFF_FFFF);
+    content[20..24].copy_from_slice(&subkeys.to_le_bytes());
+    content[28..32].copy_from_slice(&list.to_le_bytes());
+    content
+}
+
+fn plain_key(name: &str) -> Vec<u8> {
+    key_node_content(name, 0, 0xFFFF_FFFF)
+}
+
+/// An `lf` or `lh` list: each entry is a key-node offset and its hint (lf) or hash (lh).
+fn leaf_list(signature: &[u8; 2], entries: &[(u32, u32)]) -> Vec<u8> {
+    let mut content = signature.to_vec();
+    content.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    for (offset, hint) in entries {
+        content.extend_from_slice(&offset.to_le_bytes());
+        content.extend_from_slice(&hint.to_le_bytes());
+    }
+    content
+}
+
+/// An `li` (key-node offsets) or `ri` (list offsets) list.
+fn offset_list(signature: &[u8; 2], offsets: &[u32]) -> Vec<u8> {
+    let mut content = signature.to_vec();
+    content.extend_from_slice(&(offsets.len() as u16).to_le_bytes());
+    for offset in offsets {
+        content.extend_from_slice(&offset.to_le_bytes());
+    }
+    content
+}
+
+fn fast_hint(name: &str) -> u32 {
+    let mut hint = [0u8; 4];
+    for (dst, src) in hint.iter_mut().zip(name.bytes()) {
+        *dst = src;
+    }
+    u32::from_le_bytes(hint)
+}
+
+fn hash(name: &str) -> u32 {
+    crate::cell::HashLeafCell::hash_name(name)
+}
+
+/// One hbin holding `cells` in slots, the rest of it free.
+fn hive_bytes_from_slots(cells: &[Vec<u8>]) -> Vec<u8> {
+    const BIN_SIZE: usize = 4096;
+    let mut hbin = Vec::with_capacity(BIN_SIZE);
+    hbin.extend_from_slice(b"hbin");
+    hbin.extend_from_slice(&0u32.to_le_bytes());
+    hbin.extend_from_slice(&(BIN_SIZE as u32).to_le_bytes());
+    hbin.extend_from_slice(&[0u8; 20]);
+    for cell in cells {
+        hbin.extend_from_slice(&slot_cell(cell));
+    }
+    let free = BIN_SIZE - hbin.len();
+    hbin.extend_from_slice(&(free as i32).to_le_bytes());
+    hbin.resize(BIN_SIZE, 0);
+
+    let mut raw = vec![0u8; 4096];
+    raw[0..4].copy_from_slice(b"regf");
+    raw[36..40].copy_from_slice(&(ROOT_CELL_OFFSET as u32).to_le_bytes());
+    raw[40..44].copy_from_slice(&(BIN_SIZE as u32).to_le_bytes());
+    raw.extend_from_slice(&hbin);
+    raw
+}
+
+fn hive_from_slots(cells: &[Vec<u8>]) -> HiveFiles {
+    use forensic_rs::prelude::testing::InMemoryVirtualFileSystem;
+    let mem_fs = InMemoryVirtualFileSystem::new().with_file("primary", hive_bytes_from_slots(cells));
+    let primary = mem_fs.open(FPath::new("primary")).unwrap();
+    HiveFiles::new(FPathBuf::new(), primary).unwrap()
+}
+
+/// The SAM-mounted reader over `cells`, for the `Registry` view of the same hive.
+fn reader_from_slots(cells: &[Vec<u8>]) -> HiveRegistryReader {
+    let mut reader = HiveRegistryReader::new();
+    reader.set_sam(hive_from_slots(cells));
+    reader
+}
+
+fn names(keys: &[KeyEntry]) -> Vec<String> {
+    keys.iter().map(|k| k.name.to_string()).collect()
+}
+
+fn lazy_names(reader: &dyn Registry, path: &str) -> Vec<String> {
+    let key = reader.key(path).unwrap();
+    key.keys_iter().unwrap().map(|k| k.unwrap().name.to_string()).collect()
+}
+
+fn found_at(hive: &mut HiveFiles, path: &str) -> Option<u64> {
+    match hive.open_key(path) {
+        Ok(HiveOffset::Real(offset)) => Some(offset),
+        _ => None,
+    }
+}
+
+#[test]
+fn lookup_ends_on_an_lh_hash_collision() {
+    // The lh entry carries the hash of "Missing" but points to the key "Present". The lookup of
+    // "Missing" used to re-pick that entry forever after the name check failed.
+    let mut hive = hive_from_slots(&[
+        key_with_subkeys("ROOT", 1, slot(1)),
+        leaf_list(b"lh", &[(slot(2), hash("Missing"))]),
+        plain_key("Present"),
+    ]);
+    assert_eq!(None, found_at(&mut hive, "Missing"));
+    // The stored hash does not rule a key out: "Present" is found by its name.
+    assert_eq!(Some(slot(2) as u64), found_at(&mut hive, "Present"));
+}
+
+#[test]
+fn lookup_never_returns_a_sibling_for_a_missing_child() {
+    // ROOT\A has only C. Looking up A\B used to backtrack into ROOT's list and return ROOT\B.
+    let mut hive = hive_from_slots(&[
+        key_with_subkeys("ROOT", 2, slot(1)),
+        leaf_list(b"lf", &[(slot(2), fast_hint("A")), (slot(3), fast_hint("B"))]),
+        key_with_subkeys("A", 1, slot(4)),
+        plain_key("B"),
+        leaf_list(b"lf", &[(slot(5), fast_hint("C"))]),
+        plain_key("C"),
+    ]);
+    assert_eq!(None, found_at(&mut hive, r"A\B"));
+    assert_eq!(Some(slot(5) as u64), found_at(&mut hive, r"A\C"));
+    assert_eq!(Some(slot(3) as u64), found_at(&mut hive, "B"));
+}
+
+#[test]
+fn index_root_over_hash_leaves_lists_and_finds_every_subkey() {
+    // Windows splits a large subkey list into lh lists under an ri. The eager listing used to
+    // drop every subkey behind an ri that pointed to lf/lh lists.
+    let cells = [
+        key_with_subkeys("ROOT", 2, slot(1)),
+        offset_list(b"ri", &[slot(2), slot(3)]),
+        leaf_list(b"lh", &[(slot(4), hash("A"))]),
+        leaf_list(b"lh", &[(slot(5), hash("B"))]),
+        plain_key("A"),
+        plain_key("B"),
+    ];
+    let mut hive = hive_from_slots(&cells);
+    assert_eq!(
+        vec!["A", "B"],
+        names(&keys_from_hive(&mut hive, ROOT_CELL_OFFSET).unwrap())
+    );
+    assert_eq!(Some(slot(5) as u64), found_at(&mut hive, "B"));
+
+    let reader = reader_from_slots(&cells);
+    assert_eq!(vec!["A", "B"], names(&reader.key(r"HKLM\SAM").unwrap().keys().unwrap()));
+    assert_eq!(vec!["A", "B"], lazy_names(&reader, r"HKLM\SAM"));
+}
+
+#[test]
+fn a_list_that_names_itself_ends() {
+    // An li whose first entry is the li itself used to grow the eager listing without end.
+    let li_cells = [
+        key_with_subkeys("ROOT", 1, slot(1)),
+        offset_list(b"li", &[slot(1), slot(2)]),
+        plain_key("A"),
+    ];
+    let mut hive = hive_from_slots(&li_cells);
+    assert_eq!(vec!["A"], names(&keys_from_hive(&mut hive, ROOT_CELL_OFFSET).unwrap()));
+    assert_eq!(Some(slot(2) as u64), found_at(&mut hive, "A"));
+    assert_eq!(None, found_at(&mut hive, "Missing"));
+
+    // An ri that names itself used to loop the lazy iterator forever.
+    let ri_cells = [
+        key_with_subkeys("ROOT", 1, slot(1)),
+        offset_list(b"ri", &[slot(1), slot(2)]),
+        leaf_list(b"lh", &[(slot(3), hash("A"))]),
+        plain_key("A"),
+    ];
+    let mut hive = hive_from_slots(&ri_cells);
+    assert_eq!(vec!["A"], names(&keys_from_hive(&mut hive, ROOT_CELL_OFFSET).unwrap()));
+    assert_eq!(None, found_at(&mut hive, "Missing"));
+    let reader = reader_from_slots(&ri_cells);
+    assert_eq!(vec!["A"], lazy_names(&reader, r"HKLM\SAM"));
+}
+
+#[test]
+fn huge_declared_counts_reserve_nothing_up_front() {
+    // A key node declaring u32::MAX subkeys and values used to reserve tens of gigabytes before
+    // reading a single list entry, and the process aborted.
+    let mut root = key_with_subkeys("ROOT", u32::MAX, slot(1));
+    root[36..40].copy_from_slice(&u32::MAX.to_le_bytes()); // number_key_values
+    root[40..44].copy_from_slice(&slot(3).to_le_bytes()); // key_values_list_offset
+    // The values list: one entry, which is not a value cell.
+    let mut values_list = vec![0xAA, 0xBB];
+    values_list.extend_from_slice(&slot(2).to_le_bytes());
+    let cells = [
+        root,
+        leaf_list(b"lh", &[(slot(2), hash("A"))]),
+        plain_key("A"),
+        values_list,
+    ];
+    let mut hive = hive_from_slots(&cells);
+    assert_eq!(vec!["A"], names(&keys_from_hive(&mut hive, ROOT_CELL_OFFSET).unwrap()));
+    assert!(values_from_hive(&mut hive, ROOT_CELL_OFFSET).unwrap().is_empty());
+
+    let reader = reader_from_slots(&cells);
+    let key = reader.key(r"HKLM\SAM").unwrap();
+    assert!(key.values().unwrap().is_empty());
+    assert_eq!(0, key.values_iter().unwrap().count());
+}

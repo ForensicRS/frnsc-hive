@@ -279,8 +279,17 @@ pub fn read_hive_bin_at_file_position(file: &mut Box<dyn VirtualFile>) -> Forens
         file.seek(std::io::SeekFrom::Start(initial_offset))?;
         return Err(ForensicError::registry_hive_error("hive_bin_header", "too small"));
     }
-    let mut buff = vec![0u8; header.size as usize - 32];
-    file.read_exact(&mut buff)?;
+    // Read at most what the header declares, growing with what the file actually holds: a
+    // corrupt size must not allocate gigabytes up front.
+    let want = header.size as usize - 32;
+    let mut buff = Vec::new();
+    std::io::Read::read_to_end(&mut std::io::Read::take(&mut **file, want as u64), &mut buff)?;
+    if buff.len() < want {
+        return Err(ForensicError::registry_hive_error(
+            "hive_bin_header",
+            "bin size larger than the file holds",
+        ));
+    }
     Ok((header, buff))
 }
 
@@ -313,6 +322,26 @@ pub fn read_cells(data: &[u8], bin_offset: u64, findings: &mut Vec<Finding>) -> 
         let mut peek = ByteReader::new(&data[offset..]);
         let cell_len_i = peek.read_i32_le()?;
         let cell_len = cell_len_i.unsigned_abs() as usize;
+        // Every cell is a multiple of 8 bytes and holds at least its size field plus a
+        // signature. A smaller or misaligned length is corruption, and the walk can't go on: a
+        // length of 0 would never advance, and any other bad length lands every later cell on
+        // garbage. Keep the cells read so far and say where the walk stopped.
+        if cell_len < 8 || cell_len % 8 != 0 {
+            findings.push(
+                Finding::new(
+                    FindingSeverity::Medium,
+                    FindingCategory::IntegrityIssue,
+                    "Hive bin cell walk stopped at an invalid cell size",
+                )
+                .with_description(format!(
+                    "The cell at offset {} declares a size of {cell_len} bytes (a cell is a \
+                     multiple of 8 and at least 8 bytes). The rest of the hive bin at offset \
+                     {bin_offset} was not read.",
+                    bin_offset + offset as u64
+                )),
+            );
+            break;
+        }
         if offset + cell_len > len {
             return Err(ForensicError::registry_hive_error(
                 "hive_cell",
@@ -490,5 +519,47 @@ mod tst {
         data.extend_from_slice(&[0xAA, 0xAA, 0xAA, 0xAA]);
         data.push(0xFF); // truncated trailing cell: only 1 byte where a length prefix is expected
         assert!(read_cells(&data, 0, &mut Vec::new()).is_err());
+    }
+
+    // --- read_cells: an invalid cell size stops the walk, it never loops ---------------------
+
+    #[test]
+    fn read_cells_stops_at_a_zero_cell_size() {
+        // One valid 8-byte cell, then a cell whose size field is 0: the walk used to add 0 to its
+        // offset and spin forever.
+        let mut data = (-8i32).to_le_bytes().to_vec();
+        data.extend_from_slice(&[0xAA; 4]);
+        data.extend_from_slice(&[0u8; 24]);
+        let mut findings = Vec::new();
+        let cells = read_cells(&data, 0, &mut findings).unwrap();
+        assert_eq!(1, cells.len());
+        assert_eq!(1, findings.len());
+        assert!(findings[0].title.contains("invalid cell size"), "{:?}", findings[0]);
+    }
+
+    #[test]
+    fn read_cells_stops_at_a_misaligned_cell_size() {
+        let mut data = (-12i32).to_le_bytes().to_vec();
+        data.resize(32, 0xAA);
+        let mut findings = Vec::new();
+        assert!(read_cells(&data, 0, &mut findings).unwrap().is_empty());
+        assert_eq!(1, findings.len());
+    }
+
+    // --- read_hive_bin_at_file_position: the declared size is not an allocation ---------------
+
+    #[test]
+    fn a_bin_larger_than_the_file_is_an_error_not_an_allocation() {
+        use forensic_rs::prelude::testing::InMemoryVirtualFileSystem;
+        use forensic_rs::prelude::{FPath, FileSystem};
+        // A bin header declaring almost 4 GiB, with 64 bytes behind it: the reader used to
+        // allocate the declared size before reading.
+        let mut bin = b"hbin".to_vec();
+        bin.extend_from_slice(&0u32.to_le_bytes());
+        bin.extend_from_slice(&0xFFFF_F000u32.to_le_bytes());
+        bin.resize(32 + 64, 0);
+        let fs = InMemoryVirtualFileSystem::new().with_file("bin", bin);
+        let mut file = fs.open(FPath::new("bin")).unwrap();
+        assert!(read_hive_bin_at_file_position(&mut file).is_err());
     }
 }
