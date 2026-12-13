@@ -744,10 +744,20 @@ fn value_data(hive: &mut HiveFiles, data_type: u32, data_offset: u32, data_size:
             format!("segment list at offset={list_offset} holds fewer than {segments} entries"),
         )
     })?;
-    let mut out = Vec::with_capacity(size.min(segments * BIG_DATA_SEGMENT_SIZE));
+    let budget = usize::try_from(hive.bins_byte_budget()).unwrap_or(usize::MAX);
+    let mut out = Vec::with_capacity(size.min(segments * BIG_DATA_SEGMENT_SIZE).min(budget));
+    // A segment named twice would repeat the same bytes into the value (and a list naming one
+    // segment 65,535 times turns 16 KiB of file into a gigabyte): segments are distinct cells.
+    let mut seen_segments = BTreeSet::new();
     for segment_offset in parse_offsets_list(list)? {
         if out.len() >= size {
             break;
+        }
+        if !seen_segments.insert(segment_offset) {
+            return Err(ForensicError::registry_cell_error(
+                "big_data",
+                format!("record at offset={data_offset} names the segment at offset={segment_offset} twice"),
+            ));
         }
         let segment = match hive.get_cell_at_offset(segment_offset as u64)? {
             HiveCell::Invalid(ic) => ic.content.clone(),
@@ -791,6 +801,7 @@ fn read_value_from_hive(hive: &mut HiveFiles, offset: u64, value_name: &str) -> 
                     offsets.push(o);
                 }
             }
+            dedup_value_offsets(&mut offsets, key_values_list_offset);
         }
     }
     let mut data = None;
@@ -845,8 +856,10 @@ fn values_from_hive(hive: &mut HiveFiles, offset: u64) -> ForensicResult<Vec<(Re
         let values_cell_list = hive.get_cell_at_offset(key_values_list_offset as u64)?;
         if let HiveCell::Invalid(ic) = values_cell_list {
             offsets.extend(parse_offsets_list(&ic.content)?.into_iter().filter(|&o| o > 0));
+            dedup_value_offsets(&mut offsets, key_values_list_offset);
         }
     }
+    let mut budget = ListingBudget::new(hive, "registry_values");
     let mut results = Vec::with_capacity(offsets.len());
     for offset in offsets {
         let value_cell = match hive.get_cell_at_offset(offset as u64) {
@@ -863,6 +876,7 @@ fn values_from_hive(hive: &mut HiveFiles, offset: u64) -> ForensicResult<Vec<(Re
             ),
             _ => continue,
         };
+        budget.charge(stored_data_size(data_type, data_size))?;
         match decode_value_cell(hive, data_type, data_offset, data_size, flags) {
             Ok(v) => results.push((name, v)),
             Err(e) => warn!("skipping undecodable value {}: {:?}", name, e),
@@ -887,6 +901,66 @@ fn reserve_for(declared: u32) -> usize {
     (declared as usize).min(MAX_RESERVED_ITEMS)
 }
 
+/// Drops the second and later copies of an offset in a key's values list: a value cell named
+/// twice is one value, not two (and listing it again and again multiplies its data).
+fn dedup_value_offsets(offsets: &mut Vec<u32>, list_offset: u32) {
+    let mut seen = BTreeSet::new();
+    let before = offsets.len();
+    offsets.retain(|o| seen.insert(*o));
+    if offsets.len() != before {
+        warn!(
+            "values list at offset={} names {} value cell(s) more than once: each is listed once",
+            list_offset,
+            before - offsets.len()
+        );
+    }
+}
+
+/// The bytes a value keeps outside its value cell: none when the data is resident (in the
+/// data-offset field itself) or the type is `REG_NONE`, else its declared size.
+fn stored_data_size(data_type: u32, data_size: u32) -> u64 {
+    if data_type == DATA_TYPE_NONE || (data_size as i32) < 0 {
+        0
+    } else {
+        data_size as u64
+    }
+}
+
+/// Bytes read so far for one listing of a key's names or values, against what the hive holds
+/// ([HiveFiles::bins_byte_budget]). Hive cells do not overlap, so a listing past that budget is
+/// built from overlapping or shared cells, which turn a small file into an unbounded amount of
+/// memory; it is refused with a `LimitExceeded` error rather than cut short.
+struct ListingBudget {
+    operation: &'static str,
+    used: u64,
+    max: u64,
+}
+
+impl ListingBudget {
+    fn new(hive: &HiveFiles, operation: &'static str) -> Self {
+        Self {
+            operation,
+            used: 0,
+            max: hive.bins_byte_budget(),
+        }
+    }
+
+    fn charge(&mut self, bytes: u64) -> ForensicResult<()> {
+        let would_total = self.used.saturating_add(bytes);
+        if would_total > self.max {
+            return Err(ForensicError::limit_exceeded(
+                self.operation,
+                forensic_rs::core::limits::LimitExceeded::ExpandedBytes {
+                    would_total,
+                    max: self.max,
+                },
+            ));
+        }
+        self.used = would_total;
+        Ok(())
+    }
+}
+
 /// What a subkeys list stores beside a key-node offset to speed up lookups.
 enum ListHint {
     /// An `lh` entry: the hash of the name.
@@ -903,7 +977,7 @@ enum ListHint {
 /// itself or an enclosing list ends instead of looping. The top list must be a list cell; a
 /// nested entry that isn't readable or isn't a list is skipped.
 fn subkey_entries(hive: &mut HiveFiles, list_offset: u32) -> ForensicResult<Vec<(u32, ListHint)>> {
-    let mut entries = Vec::new();
+    let mut entries: Vec<(u32, ListHint)> = Vec::new();
     let mut seen = BTreeSet::new();
     let mut stack = vec![list_offset];
     while let Some(list) = stack.pop() {
@@ -937,6 +1011,18 @@ fn subkey_entries(hive: &mut HiveFiles, list_offset: u32) -> ForensicResult<Vec<
             }
             _ => warn!("skipping a non-list cell at offset={} in a subkeys list", list),
         }
+    }
+    // A key node named twice is one subkey, not two (and naming one with a long name again and
+    // again multiplies it).
+    let mut seen_keys = BTreeSet::new();
+    let before = entries.len();
+    entries.retain(|(offset, _)| seen_keys.insert(*offset));
+    if entries.len() != before {
+        warn!(
+            "subkeys list at offset={} names {} key node(s) more than once: each is listed once",
+            list_offset,
+            before - entries.len()
+        );
     }
     Ok(entries)
 }
@@ -986,14 +1072,19 @@ fn keys_from_hive(hive: &mut HiveFiles, offset: u64) -> ForensicResult<Vec<KeyEn
         return Ok(subkeys);
     }
     let entries = subkey_entries(hive, subkeys_list_offset)?;
+    let mut budget = ListingBudget::new(hive, "registry_subkeys");
     let mut subkeys = Vec::with_capacity(entries.len());
     for (offset, _) in entries {
         match hive.get_cell_at_offset(offset as u64) {
-            Ok(HiveCell::KeyNode(v)) => subkeys.push(KeyEntry::new(
-                v.key_name.clone(),
-                Some(ForensicTimestamp::from_win_filetime(v.last_written_timestamp)),
-                true,
-            )),
+            Ok(HiveCell::KeyNode(v)) => {
+                let entry = KeyEntry::new(
+                    v.key_name.clone(),
+                    Some(ForensicTimestamp::from_win_filetime(v.last_written_timestamp)),
+                    true,
+                );
+                budget.charge(v.key_name_length as u64)?;
+                subkeys.push(entry);
+            }
             Ok(_) => {}
             Err(e) => warn!("Error loading cell at offset={}: {:?}", offset, e),
         }
@@ -1128,6 +1219,9 @@ pub struct HiveKeysIter<'a> {
     /// The list cells already expanded: a list that names itself or an enclosing list is not
     /// expanded again, so the walk ends.
     seen_lists: BTreeSet<u32>,
+    /// The key nodes already yielded: a key named twice is listed once, as [Registry::keys_raw]
+    /// lists it.
+    seen_keys: BTreeSet<u32>,
 }
 impl<'a> Iterator for HiveKeysIter<'a> {
     type Item = ForensicResult<KeyEntry>;
@@ -1144,6 +1238,9 @@ impl<'a> Iterator for HiveKeysIter<'a> {
                 }
             };
             match cell {
+                HiveCell::KeyNode(_) if !self.seen_keys.insert(offset) => {
+                    warn!("key node at offset={} is listed again: listed once", offset);
+                }
                 HiveCell::KeyNode(v) => {
                     return Some(Ok(KeyEntry::new(
                         v.key_name.clone(),
@@ -1176,6 +1273,9 @@ impl<'a> Iterator for HiveKeysIter<'a> {
 pub struct HiveValuesIter<'a> {
     hive: MutexGuard<'a, HiveFiles>,
     pending: VecDeque<u32>,
+    /// The data bytes read so far against what the hive holds: once a value would pass it, that
+    /// value is a `LimitExceeded` error and the iterator ends.
+    budget: ListingBudget,
 }
 impl<'a> Iterator for HiveValuesIter<'a> {
     type Item = ForensicResult<(RegString, RegValue)>;
@@ -1202,6 +1302,10 @@ impl<'a> Iterator for HiveValuesIter<'a> {
                 ),
                 _ => continue,
             };
+            if let Err(e) = self.budget.charge(stored_data_size(data_type, data_size)) {
+                self.pending.clear();
+                return Some(Err(e));
+            }
             return Some(
                 match decode_value_cell(&mut self.hive, data_type, data_offset, data_size, flags) {
                     Ok(v) => Ok((name, v)),
@@ -1741,6 +1845,20 @@ impl HiveFiles {
         HIVE_BASE_BLOCK_SIZE
     }
 
+    /// The bytes the hive-bins data really holds: the declared size, bounded by the file (or the
+    /// log-patched copy). Cells do not overlap, so no listing of one key's names or values can
+    /// legitimately hold more bytes than this; it is the budget [ListingBudget] enforces.
+    pub(crate) fn bins_byte_budget(&self) -> u64 {
+        if let Some(bins) = &self.patched_bins {
+            return bins.len() as u64;
+        }
+        let declared = self.base_block.hive_bins_data_size as u64;
+        match self.primary.metadata() {
+            Ok(m) => declared.min(m.len().saturating_sub(self.hive_bins_data_offset())),
+            Err(_) => declared,
+        }
+    }
+
     /// Returns the full hive-bins-data region as an owned buffer: [Self::patched_bins] if log
     /// replay populated it, otherwise a fresh read from [Self::primary]. Used by
     /// [crate::recovery]'s unallocated-cell walk, which needs to scan contiguous raw bytes rather
@@ -2071,10 +2189,16 @@ impl Registry for HiveRegistryReader {
                 if number_key_values > 0 {
                     let values_cell_list = hive.get_cell_at_offset(key_values_list_offset as u64)?;
                     if let HiveCell::Invalid(ic) = values_cell_list {
-                        pending.extend(parse_offsets_list(&ic.content)?.into_iter().filter(|&o| o > 0));
+                        let mut offsets: Vec<u32> = parse_offsets_list(&ic.content)?
+                            .into_iter()
+                            .filter(|&o| o > 0)
+                            .collect();
+                        dedup_value_offsets(&mut offsets, key_values_list_offset);
+                        pending.extend(offsets);
                     }
                 }
-                Ok(Box::new(HiveValuesIter { hive, pending }))
+                let budget = ListingBudget::new(&hive, "registry_values");
+                Ok(Box::new(HiveValuesIter { hive, pending, budget }))
             }
         }
     }
@@ -2120,6 +2244,7 @@ impl Registry for HiveRegistryReader {
                     hive,
                     pending,
                     seen_lists: BTreeSet::new(),
+                    seen_keys: BTreeSet::new(),
                 }))
             }
         }

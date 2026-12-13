@@ -113,6 +113,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - declared subkey, value and big-data counts, a hive bin's size and a cell's size reserved
     memory before anything was read (up to hundreds of GB); reads are now bounded by what the file
     holds.
+  - repeated, shared or overlapping cells multiplied memory without bound: a subkeys list or a
+    values list naming one cell many times listed it that many times (a 64 KiB key name or a
+    large value repeated across a whole list cell is gigabytes from a few hundred KB), and a
+    big-data record naming one segment many times joined it that many times (1 GiB from a 256 KiB
+    list). A key or value named twice is now listed once (with a `warn!`), a big-data record that
+    names a segment twice is an error, and one listing of a key's subkey names or value data
+    larger than the hive itself, which only overlapping or shared cells can build, is refused
+    with a `LimitExceeded` error (`keys()`, `values()`, `values_iter()`).
 - `keys()` dropped every subkey of a key whose `ri` index pointed to `lf`/`lh` lists, the layout
   Windows writes for keys with many subkeys. `keys_iter()` was not affected.
 - The cell cache never evicted once its read counter grew past its entries' average age (it

@@ -1234,3 +1234,234 @@ fn huge_declared_counts_reserve_nothing_up_front() {
     assert!(key.values().unwrap().is_empty());
     assert_eq!(0, key.values_iter().unwrap().count());
 }
+
+// --- Hostile structure: repeated, shared and overlapping cells must not multiply memory ----------
+
+/// A `vk` cell's content: an ASCII-named value whose data is `data_size` bytes at `data_offset`.
+fn value_cell(name: &str, data_type: u32, data_size: u32, data_offset: u32) -> Vec<u8> {
+    let mut content = b"vk".to_vec();
+    content.extend_from_slice(&(name.len() as u16).to_le_bytes());
+    content.extend_from_slice(&data_size.to_le_bytes());
+    content.extend_from_slice(&data_offset.to_le_bytes());
+    content.extend_from_slice(&data_type.to_le_bytes());
+    content.extend_from_slice(&crate::cell::VALUE_COMP_NAME_FLAG.to_le_bytes());
+    content.extend_from_slice(&0u16.to_le_bytes());
+    content.extend_from_slice(name.as_bytes());
+    content
+}
+
+/// A values list: the bare offsets of its value cells.
+fn values_list(offsets: &[u32]) -> Vec<u8> {
+    offsets.iter().flat_map(|o| o.to_le_bytes()).collect()
+}
+
+/// An `nk` with `values` values in the list at `list`.
+fn key_with_values(name: &str, values: u32, list: u32) -> Vec<u8> {
+    let mut content = key_node_content(name, 0, 0xFFFF_FFFF);
+    content[36..40].copy_from_slice(&values.to_le_bytes());
+    content[40..44].copy_from_slice(&list.to_le_bytes());
+    content
+}
+
+/// Like [hive_bytes_from_slots], with `tail` (raw bytes, cells already framed) placed right after
+/// the slots, at [slot]`(cells.len())`, and the bin grown to hold it. `minor_version` 5 allows
+/// big-data records.
+fn hive_bytes_with_tail(cells: &[Vec<u8>], tail: &[u8]) -> Vec<u8> {
+    let used = 32 + SLOT * cells.len() + tail.len();
+    let bin_size = (used + 8).div_ceil(4096) * 4096;
+    let mut hbin = Vec::with_capacity(bin_size);
+    hbin.extend_from_slice(b"hbin");
+    hbin.extend_from_slice(&0u32.to_le_bytes());
+    hbin.extend_from_slice(&(bin_size as u32).to_le_bytes());
+    hbin.extend_from_slice(&[0u8; 20]);
+    for cell in cells {
+        hbin.extend_from_slice(&slot_cell(cell));
+    }
+    hbin.extend_from_slice(tail);
+    let free = bin_size - hbin.len();
+    hbin.extend_from_slice(&(free as i32).to_le_bytes());
+    hbin.resize(bin_size, 0);
+
+    let mut raw = vec![0u8; 4096];
+    raw[0..4].copy_from_slice(b"regf");
+    raw[24..28].copy_from_slice(&5u32.to_le_bytes()); // minor_version
+    raw[36..40].copy_from_slice(&(ROOT_CELL_OFFSET as u32).to_le_bytes());
+    raw[40..44].copy_from_slice(&(bin_size as u32).to_le_bytes());
+    raw.extend_from_slice(&hbin);
+    raw
+}
+
+fn reader_from_bytes(raw: Vec<u8>) -> HiveRegistryReader {
+    use forensic_rs::prelude::testing::InMemoryVirtualFileSystem;
+    let mem_fs = InMemoryVirtualFileSystem::new().with_file("primary", raw);
+    let primary = mem_fs.open(FPath::new("primary")).unwrap();
+    let mut reader = HiveRegistryReader::new();
+    reader.set_sam(HiveFiles::new(FPathBuf::new(), primary).unwrap());
+    reader
+}
+
+/// A framed, allocated cell of exactly `size` bytes (a multiple of 8) holding `content`.
+fn framed_cell(size: usize, content: &[u8]) -> Vec<u8> {
+    let mut cell = (-(size as i32)).to_le_bytes().to_vec();
+    cell.extend_from_slice(content);
+    cell.resize(size, 0);
+    cell
+}
+
+const REG_BINARY: u32 = 3;
+
+#[test]
+fn an_index_root_cycle_through_nested_roots_ends() {
+    // ri -> ri -> (the first ri, an lh): the inner root names its ancestor.
+    let cells = [
+        key_with_subkeys("ROOT", 1, slot(1)),
+        offset_list(b"ri", &[slot(2)]),
+        offset_list(b"ri", &[slot(1), slot(3)]),
+        leaf_list(b"lh", &[(slot(4), hash("A"))]),
+        plain_key("A"),
+    ];
+    let mut hive = hive_from_slots(&cells);
+    assert_eq!(vec!["A"], names(&keys_from_hive(&mut hive, ROOT_CELL_OFFSET).unwrap()));
+    assert_eq!(None, found_at(&mut hive, "Missing"));
+    let reader = reader_from_slots(&cells);
+    assert_eq!(vec!["A"], lazy_names(&reader, r"HKLM\SAM"));
+}
+
+#[test]
+fn a_key_that_lists_itself_as_a_subkey_lists_once_and_opens_to_itself() {
+    // A key-tree cycle: ROOT's subkeys list names ROOT. Each listing ends; the tree it describes
+    // is infinite, and a caller walking it must bound its own walk (depth or visited offsets).
+    let cells = [
+        key_with_subkeys("ROOT", 2, slot(1)),
+        leaf_list(b"lh", &[(slot(0), hash("ROOT")), (slot(2), hash("A"))]),
+        plain_key("A"),
+    ];
+    let mut hive = hive_from_slots(&cells);
+    assert_eq!(
+        vec!["ROOT", "A"],
+        names(&keys_from_hive(&mut hive, ROOT_CELL_OFFSET).unwrap())
+    );
+    assert_eq!(Some(ROOT_CELL_OFFSET), found_at(&mut hive, r"ROOT\ROOT\ROOT"));
+    let reader = reader_from_slots(&cells);
+    assert_eq!(vec!["ROOT", "A"], lazy_names(&reader, r"HKLM\SAM"));
+}
+
+#[test]
+fn a_subkey_named_twice_is_listed_once() {
+    // An lh naming one key node three times used to list it three times; with a 64 KiB name
+    // repeated across a whole list cell, that is gigabytes from a few hundred kilobytes.
+    let cells = [
+        key_with_subkeys("ROOT", 3, slot(1)),
+        leaf_list(
+            b"lh",
+            &[(slot(2), hash("A")), (slot(2), hash("A")), (slot(2), hash("A"))],
+        ),
+        plain_key("A"),
+    ];
+    let mut hive = hive_from_slots(&cells);
+    assert_eq!(vec!["A"], names(&keys_from_hive(&mut hive, ROOT_CELL_OFFSET).unwrap()));
+    let reader = reader_from_slots(&cells);
+    assert_eq!(vec!["A"], lazy_names(&reader, r"HKLM\SAM"));
+}
+
+#[test]
+fn a_value_named_twice_is_listed_once() {
+    let cells = [
+        key_with_values("ROOT", 3, slot(1)),
+        values_list(&[slot(2), slot(2), slot(2)]),
+        value_cell("v", REG_BINARY, 8, slot(3)),
+        vec![1, 2, 3, 4, 5, 6, 7, 8],
+    ];
+    let mut hive = hive_from_slots(&cells);
+    assert_eq!(1, values_from_hive(&mut hive, ROOT_CELL_OFFSET).unwrap().len());
+    let reader = reader_from_slots(&cells);
+    let key = reader.key(r"HKLM\SAM").unwrap();
+    assert_eq!(1, key.values().unwrap().len());
+    assert_eq!(1, key.values_iter().unwrap().count());
+    assert!(key.value("v").is_ok());
+}
+
+#[test]
+fn big_data_naming_a_segment_twice_is_an_error() {
+    // The segment list names one 16,344-byte segment twice. It used to be joined twice into the
+    // value; 65,535 copies of one segment made a 1 GiB value from a 256 KiB list.
+    let size = crate::value::BIG_DATA_SEGMENT_SIZE;
+    let tail_offset = slot(5);
+    let mut db = b"db".to_vec();
+    db.extend_from_slice(&2u16.to_le_bytes());
+    db.extend_from_slice(&slot(3).to_le_bytes());
+    let cells = [
+        key_with_values("ROOT", 1, slot(1)),
+        values_list(&[slot(2)]),
+        value_cell("big", REG_BINARY, (size + 1) as u32, slot(4)),
+        values_list(&[tail_offset, tail_offset]),
+        db,
+    ];
+    let segment = framed_cell((4 + size).div_ceil(8) * 8, &vec![0x41; size]);
+    let reader = reader_from_bytes(hive_bytes_with_tail(&cells, &segment));
+    let key = reader.key(r"HKLM\SAM").unwrap();
+    let err = key.value("big").unwrap_err();
+    assert!(format!("{err:?}").contains("twice"), "{err:?}");
+    assert!(key.values().unwrap().is_empty());
+}
+
+#[test]
+fn values_sharing_one_data_cell_past_the_hive_size_are_refused() {
+    // Twenty value cells all point at one 3,000-byte data cell: 60,000 bytes of values from an
+    // 8 KiB hive. Cells do not overlap in a real hive, so a listing larger than the hive is
+    // refused with LimitExceeded instead of being built.
+    const N: usize = 20;
+    let data_offset = slot(N + 2);
+    let mut cells = vec![
+        key_with_values("ROOT", N as u32, slot(1)),
+        values_list(&(0..N).map(|i| slot(i + 2)).collect::<Vec<_>>()),
+    ];
+    for i in 0..N {
+        cells.push(value_cell(&format!("v{i}"), REG_BINARY, 3000, data_offset));
+    }
+    let reader = reader_from_bytes(hive_bytes_with_tail(&cells, &framed_cell(3008, &[0x42; 3004])));
+    let key = reader.key(r"HKLM\SAM").unwrap();
+    let err = key.values().unwrap_err();
+    assert_eq!(forensic_rs::err::ErrorKind::LimitExceeded, err.kind(), "{err:?}");
+    let items: Vec<_> = key.values_iter().unwrap().collect();
+    assert!(items.len() <= N && items.last().unwrap().is_err(), "{items:?}");
+    // One value alone is fine.
+    assert_eq!(
+        3000,
+        match key.value("v0").unwrap() {
+            RegValue::Binary(b) => b.len(),
+            other => panic!("{other:?}"),
+        }
+    );
+}
+
+#[test]
+fn overlapping_key_nodes_past_the_hive_size_are_refused() {
+    // Key nodes nested inside each other's names: each name runs to the end of the region, so
+    // the names add up to far more than the hive holds. Real cells never overlap.
+    const REGION: usize = 8000;
+    const STEP: usize = 96;
+    let count = (REGION - 200) / STEP;
+    let base = slot(2) as usize;
+    let mut region = vec![0x61u8; REGION];
+    let mut offsets = Vec::new();
+    for i in 0..count {
+        let at = i * STEP;
+        let mut content = key_node_content("", 0, 0xFFFF_FFFF);
+        let name_len = REGION - at - 4 - content.len();
+        let name_len_at = content.len() - 4;
+        content[name_len_at..name_len_at + 2].copy_from_slice(&(name_len as u16).to_le_bytes());
+        region[at..at + 4].copy_from_slice(&(-((REGION - at) as i32)).to_le_bytes());
+        region[at + 4..at + 4 + content.len()].copy_from_slice(&content);
+        offsets.push((base + at) as u32);
+    }
+    // The li listing every nested key node is too large for a slot: it follows the region.
+    let li_offset = (base + REGION) as u32;
+    let cells = [key_with_subkeys("ROOT", count as u32, li_offset), plain_key("unused")];
+    let mut tail = region;
+    let li = offset_list(b"li", &offsets);
+    tail.extend_from_slice(&framed_cell((4 + li.len()).div_ceil(8) * 8, &li));
+    let reader = reader_from_bytes(hive_bytes_with_tail(&cells, &tail));
+    let err = reader.key(r"HKLM\SAM").unwrap().keys().unwrap_err();
+    assert_eq!(forensic_rs::err::ErrorKind::LimitExceeded, err.kind(), "{err:?}");
+}
