@@ -128,6 +128,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   it all: walking a 12 MB SYSTEM hive's keys and values took about 300 s, and memory grew with the
   hive. It is now a least-recently-used cache of at most 2,048 cells (pinned first-bin cells
   aside); the same walk takes under half a second at 46 MB peak.
+  The cache is also bounded by bytes (64 MiB of evictable cells, the one just read aside):
+  overlapping hostile cells, each read at its own offset, can each be as large as the hive, so
+  2,048 of them could hold gigabytes.
 
 - `log::read_log_entries` rejected every `HvLE` entry longer than one 512-byte sector — i.e. any
   entry carrying a dirty page — as malformed, because it only asked for more bytes while fewer than
