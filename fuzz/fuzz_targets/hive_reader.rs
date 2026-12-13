@@ -53,8 +53,13 @@ fn walk(key: &RegKey<'_>, depth: usize, budget: &mut usize) {
     if depth >= MAX_DEPTH || *budget == 0 {
         return;
     }
-    let _ = key.values();
     let _ = key.info();
+    // Every value with its data, eagerly, then each one again by name (the `read` path).
+    if let Ok(values) = key.values() {
+        for (name, _) in values.iter().take(MAX_ITEMS) {
+            let _ = key.value(name.to_string().as_str());
+        }
+    }
     if let Ok(values) = key.values_iter() {
         values.take(MAX_ITEMS).for_each(drop);
     }

@@ -73,8 +73,10 @@ offset (or, for `HiveKind::Cached`, an id into `cached_keys`); next 6 bits are a
 
 ## Fuzzing
 
-`fuzz/` holds a cargo-fuzz target, `hive_reader`: a hostile hive opened, walked (bounded),
-looked up by fixed paths and carved through the public reader. A timeout or an out-of-memory
+`fuzz/` holds a cargo-fuzz target, `hive_reader`: a hostile hive opened, walked (bounded: 512
+keys, 16 levels; a key whose subkeys name an ancestor is an infinite tree), every key's values
+decoded eagerly, lazily and one by one by name, looked up by fixed paths and carved through the
+public reader. A timeout or an out-of-memory
 report is a finding, like a crash: `-timeout` and `-malloc_limit_mb` are part of the run.
 
 ```bash
