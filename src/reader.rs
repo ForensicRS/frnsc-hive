@@ -26,7 +26,7 @@
 //! the crate README for the current feature-completeness caveats.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
     sync::{Arc, Mutex, MutexGuard},
 };
 
@@ -1012,18 +1012,6 @@ fn subkey_entries(hive: &mut HiveFiles, list_offset: u32) -> ForensicResult<Vec<
             _ => warn!("skipping a non-list cell at offset={} in a subkeys list", list),
         }
     }
-    // A key node named twice is one subkey, not two (and naming one with a long name again and
-    // again multiplies it).
-    let mut seen_keys = BTreeSet::new();
-    let before = entries.len();
-    entries.retain(|(offset, _)| seen_keys.insert(*offset));
-    if entries.len() != before {
-        warn!(
-            "subkeys list at offset={} names {} key node(s) more than once: each is listed once",
-            list_offset,
-            before - entries.len()
-        );
-    }
     Ok(entries)
 }
 
@@ -1071,7 +1059,20 @@ fn keys_from_hive(hive: &mut HiveFiles, offset: u64) -> ForensicResult<Vec<KeyEn
         hive.merge_mounted_children(offset, &mut subkeys);
         return Ok(subkeys);
     }
-    let entries = subkey_entries(hive, subkeys_list_offset)?;
+    let mut entries = subkey_entries(hive, subkeys_list_offset)?;
+    // A key node named twice is one subkey, not two (and naming one with a long name again and
+    // again multiplies it). Only the listing needs this: a lookup stops at its first match, and
+    // deduplicating there made opening each child of a key with N subkeys cost N set inserts.
+    let mut seen_keys = HashSet::with_capacity(entries.len());
+    let before = entries.len();
+    entries.retain(|(offset, _)| seen_keys.insert(*offset));
+    if entries.len() != before {
+        warn!(
+            "subkeys list at offset={} names {} key node(s) more than once: each is listed once",
+            subkeys_list_offset,
+            before - entries.len()
+        );
+    }
     let mut budget = ListingBudget::new(hive, "registry_subkeys");
     let mut subkeys = Vec::with_capacity(entries.len());
     for (offset, _) in entries {

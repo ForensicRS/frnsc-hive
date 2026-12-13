@@ -121,6 +121,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     names a segment twice is an error, and one listing of a key's subkey names or value data
     larger than the hive itself, which only overlapping or shared cells can build, is refused
     with a `LimitExceeded` error (`keys()`, `values()`, `values_iter()`).
+    A values list cell commonly keeps stale copies of a live offset in its slack, past the key's
+    value count: such a value used to be listed (and counted) twice, and is now listed once.
 - `keys()` dropped every subkey of a key whose `ri` index pointed to `lf`/`lh` lists, the layout
   Windows writes for keys with many subkeys. `keys_iter()` was not affected.
 - The cell cache never evicted once its read counter grew past its entries' average age (it

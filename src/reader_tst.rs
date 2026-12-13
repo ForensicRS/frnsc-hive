@@ -1465,3 +1465,28 @@ fn overlapping_key_nodes_past_the_hive_size_are_refused() {
     let err = reader.key(r"HKLM\SAM").unwrap().keys().unwrap_err();
     assert_eq!(forensic_rs::err::ErrorKind::LimitExceeded, err.kind(), "{err:?}");
 }
+
+#[test]
+fn a_values_list_whose_slack_repeats_the_live_offset_lists_that_value_once() {
+    // The layout real hives carry after a value is removed: the key declares one value, and the
+    // values list cell still holds the live offset, a stale copy of that same offset and the
+    // offset of a value cell from before. The repeated offset is the same cell, so it is one
+    // value; reading it twice was the old behaviour, not a value now lost.
+    let cells = [
+        key_with_values("ROOT", 1, slot(1)),
+        values_list(&[slot(2), slot(2), slot(3)]),
+        value_cell("Live", REG_BINARY, 8, slot(4)),
+        value_cell("Stale", REG_BINARY, 8, slot(4)),
+        vec![1, 2, 3, 4, 5, 6, 7, 8],
+    ];
+    let reader = reader_from_slots(&cells);
+    let key = reader.key(r"HKLM\SAM").unwrap();
+    // Only the repeat is under test here. The stale entry past the declared count is still read
+    // as a value, as before; whether it should be is a separate question.
+    let live = |names: Vec<String>| names.iter().filter(|n| *n == "Live").count();
+    let eager = key.values().unwrap().into_iter().map(|(n, _)| n.to_string()).collect();
+    assert_eq!(1, live(eager));
+    let lazy = key.values_iter().unwrap().map(|v| v.unwrap().0.to_string()).collect();
+    assert_eq!(1, live(lazy));
+    assert!(key.value("Live").is_ok());
+}
