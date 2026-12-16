@@ -27,7 +27,11 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{
+        Arc, Mutex, MutexGuard, TryLockError,
+        atomic::{AtomicU64, Ordering as AtomicOrdering},
+    },
+    time::{Duration, Instant},
 };
 
 use forensic_rs::prelude::*;
@@ -63,25 +67,25 @@ const CLASSES_DIR: &str = r"AppData\Local\Microsoft\Windows";
 /// ```
 pub struct HiveRegistryReader {
     /// HKEY_CURRENT_CONFIG: System, System.alt, System.log, System.sav
-    current_config: Option<Mutex<HiveFiles>>,
+    current_config: Option<HiveSlot>,
     /// HKEY_USERS Default, Default.log, Default.sav Ntuser.dat, Ntuser.dat.log
     /// List with the name of the user and the Hive files
-    users: Vec<(String, Mutex<HiveFiles>)>,
+    users: Vec<(String, HiveSlot)>,
     /// HKEY_LOCAL_MACHINE\SAM Sam, Sam.log, Sam.sav
-    sam: Option<Mutex<HiveFiles>>,
+    sam: Option<HiveSlot>,
     /// HKEY_LOCAL_MACHINE\Security Security, Security.log, Security.sav
-    security: Option<Mutex<HiveFiles>>,
+    security: Option<HiveSlot>,
     /// HKEY_LOCAL_MACHINE\Software Software, Software.log, Software.sav
-    software: Option<Mutex<HiveFiles>>,
+    software: Option<HiveSlot>,
     /// HKEY_LOCAL_MACHINE\System System, System.alt, System.log, System.sav
-    system: Option<Mutex<HiveFiles>>,
+    system: Option<HiveSlot>,
     /// Mount reg files
     mounted: Mutex<MountedMap>,
     /// Associate a cached-key id with a path for the mounted registry keys
     cached_keys: Mutex<BTreeMap<u64, String>>,
     key_counter: Mutex<u64>,
     /// Other mounted hives
-    others: Vec<(String, Mutex<HiveFiles>)>,
+    others: Vec<(String, HiveSlot)>,
     /// Analyst-relevant integrity signals accumulated while loading/replaying hives (checksum
     /// mismatches, dirty hives opened without a covering log, skipped log entries, unparseable
     /// hives) — in addition to, not instead of, the `warn!`/`debug!` log lines aimed at engineers.
@@ -329,36 +333,36 @@ impl HiveRegistryReader {
     /// Sets the SAM HIVE
     pub fn set_sam(&mut self, hive: HiveFiles) {
         trace!("Loaded SAM hive");
-        self.sam = Some(Mutex::new(hive));
+        self.sam = Some(HiveSlot::new(hive));
     }
     /// Sets the SECURITY HIVE
     pub fn set_security(&mut self, hive: HiveFiles) {
         trace!("Loaded Security hive");
-        self.security = Some(Mutex::new(hive));
+        self.security = Some(HiveSlot::new(hive));
     }
     /// Sets the SOFTWARE HIVE
     pub fn set_software(&mut self, hive: HiveFiles) {
         trace!("Loaded Software hive");
-        self.software = Some(Mutex::new(hive));
+        self.software = Some(HiveSlot::new(hive));
     }
     /// Sets the SYSTEM HIVE
     pub fn set_system(&mut self, hive: HiveFiles) {
         trace!("Loaded System hive");
-        self.system = Some(Mutex::new(hive));
+        self.system = Some(HiveSlot::new(hive));
     }
     /// Sets the CurrentConfig HIVE
     pub fn set_current_config(&mut self, hive: HiveFiles) {
-        self.current_config = Some(Mutex::new(hive));
+        self.current_config = Some(HiveSlot::new(hive));
     }
     /// Adds a User HIVE. The user parameter must be the GUID of the user.
     pub fn add_user(&mut self, user: &str, hive: HiveFiles) {
         trace!("Added user {} hive", user);
-        self.users.push((user.into(), Mutex::new(hive)));
+        self.users.push((user.into(), HiveSlot::new(hive)));
     }
     /// Adds a any HIVE file. The user parameter must be the GUID of the user.
     pub fn add_other(&mut self, mount_path: &str, hive: HiveFiles) {
         trace!("Added other {} hive", mount_path);
-        self.others.push((mount_path.into(), Mutex::new(hive)));
+        self.others.push((mount_path.into(), HiveSlot::new(hive)));
     }
     /// Adds a registry key extracted from a REG file
     /// ```
@@ -435,7 +439,7 @@ impl HiveRegistryReader {
                 ForensicError::missing_data("hive", format!("Cannot find mounted HVE file {mount_path}").into())
             })?;
         let (_, hive) = &self.others[position];
-        let root_offset = match hive.try_lock() {
+        let root_offset = match hive.lock() {
             Ok(v) => v.root_cell.offset,
             Err(_) => ROOT_CELL_OFFSET,
         };
@@ -497,7 +501,7 @@ impl HiveRegistryReader {
 
     /// Resolves a real-hive-backed [HiveKind] (everything except the synthetic [HiveKind::LmRoot]/
     /// [HiveKind::UsersRoot]/[HiveKind::Cached]) to its underlying [HiveFiles].
-    fn hive_for_kind(&self, kind: HiveKind) -> ForensicResult<&Mutex<HiveFiles>> {
+    fn hive_for_kind(&self, kind: HiveKind) -> ForensicResult<&HiveSlot> {
         match kind {
             HiveKind::Sam => self
                 .sam
@@ -553,7 +557,7 @@ impl HiveRegistryReader {
         let full_path = format!("HKEY_LOCAL_MACHINE\\{key_name}");
         let is_mounted = self
             .mounted
-            .try_lock()
+            .lock()
             .map_err(|e| ForensicError::other("registry", format!("Error reading mounted keys: {e:?}")))?
             .contains(&full_path);
         if is_mounted {
@@ -656,13 +660,117 @@ fn mounted_cell_keys(cell: &crate::mounted_map::MountedCell) -> Vec<KeyEntry> {
     cell.key_names().map(|name| KeyEntry::new(name, None, true)).collect()
 }
 
-/// Locks a hive without blocking (`try_lock`, not `lock`) so a re-entrant lock attempt (e.g. a
-/// key or lazy iterator from the same hive still open elsewhere) returns a descriptive
-/// [ForensicError] immediately instead of deadlocking — `std::sync::Mutex` is not reentrant, and
-/// blocking here would silently hang instead of erroring.
-fn try_lock_hive(hive: &Mutex<HiveFiles>) -> ForensicResult<MutexGuard<'_, HiveFiles>> {
-    hive.try_lock()
-        .map_err(|e| ForensicError::other("registry", format!("Error locking hive: {e:?}")))
+/// How long a thread waits for a hive another thread holds before giving up with an error.
+/// A lazy [HiveKeysIter]/[HiveValuesIter] keeps its hive locked while it lives, so an unbounded
+/// wait could hang if its owner never drops it.
+const HIVE_LOCK_WAIT: Duration = Duration::from_secs(60);
+
+static NEXT_THREAD_TOKEN: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+    /// A process-unique, non-zero number for this thread ([std::thread::ThreadId] has no stable
+    /// integer form). `0` in [HiveSlot::owner] means "nobody".
+    static THREAD_TOKEN: u64 = NEXT_THREAD_TOKEN.fetch_add(1, AtomicOrdering::Relaxed);
+}
+
+/// A loaded hive behind a lock that tells two situations apart:
+/// - **re-entry**: the thread asking already holds the hive (a key or lazy iterator of the same
+///   hive still open on it). `std::sync::Mutex` is not reentrant, so waiting would hang: it is
+///   an immediate [ForensicError];
+/// - **contention**: another thread holds it (several parsers sharing one registry). It waits,
+///   up to [HIVE_LOCK_WAIT], then is an error too, never a hang.
+pub(crate) struct HiveSlot {
+    files: Mutex<HiveFiles>,
+    /// [THREAD_TOKEN] of the thread holding `files`, or 0.
+    owner: AtomicU64,
+}
+
+impl HiveSlot {
+    fn new(files: HiveFiles) -> Self {
+        Self {
+            files: Mutex::new(files),
+            owner: AtomicU64::new(0),
+        }
+    }
+
+    pub(crate) fn lock(&self) -> ForensicResult<HiveGuard<'_>> {
+        self.lock_within(HIVE_LOCK_WAIT)
+    }
+
+    fn lock_within(&self, wait: Duration) -> ForensicResult<HiveGuard<'_>> {
+        let me = THREAD_TOKEN.with(|t| *t);
+        let start = Instant::now();
+        let mut attempts = 0u32;
+        loop {
+            match self.files.try_lock() {
+                Ok(guard) => {
+                    self.owner.store(me, AtomicOrdering::Release);
+                    return Ok(HiveGuard {
+                        guard,
+                        owner: &self.owner,
+                    });
+                }
+                Err(TryLockError::WouldBlock) => {
+                    if self.owner.load(AtomicOrdering::Acquire) == me {
+                        return Err(ForensicError::other(
+                            "registry",
+                            "Error locking hive: re-entrant lock, this thread already holds the hive (a key iterator or value iterator is still open)".to_string(),
+                        ));
+                    }
+                    if start.elapsed() >= wait {
+                        return Err(ForensicError::other(
+                            "registry",
+                            format!("Error locking hive: timed out after {wait:?} waiting for another thread"),
+                        ));
+                    }
+                    if attempts < 64 {
+                        std::thread::yield_now();
+                    } else {
+                        let micros = (50u64 << ((attempts - 64) / 16).min(5)).min(1000);
+                        std::thread::sleep(Duration::from_micros(micros));
+                    }
+                    attempts = attempts.saturating_add(1);
+                }
+                Err(TryLockError::Poisoned(_)) => {
+                    return Err(ForensicError::other(
+                        "registry",
+                        "Error locking hive: a thread panicked while holding it".to_string(),
+                    ));
+                }
+            }
+        }
+    }
+}
+
+/// The lock on one hive; clears [HiveSlot::owner] before releasing it.
+pub(crate) struct HiveGuard<'a> {
+    guard: MutexGuard<'a, HiveFiles>,
+    owner: &'a AtomicU64,
+}
+
+impl Drop for HiveGuard<'_> {
+    fn drop(&mut self) {
+        // Runs before `guard` is released: no thread can own the hive while `owner` still names us.
+        self.owner.store(0, AtomicOrdering::Release);
+    }
+}
+
+impl std::ops::Deref for HiveGuard<'_> {
+    type Target = HiveFiles;
+    fn deref(&self) -> &HiveFiles {
+        &self.guard
+    }
+}
+
+impl std::ops::DerefMut for HiveGuard<'_> {
+    fn deref_mut(&mut self) -> &mut HiveFiles {
+        &mut self.guard
+    }
+}
+
+/// Locks a hive: an immediate error on re-entry, a bounded wait on contention (see [HiveSlot]).
+fn try_lock_hive(hive: &HiveSlot) -> ForensicResult<HiveGuard<'_>> {
+    hive.lock()
 }
 
 fn unallocated_value_error(data_type: u32, data_offset: u32) -> ForensicError {
@@ -1215,7 +1323,7 @@ impl HiveOffset {
 /// Lazy [Registry::keys_iter_raw] iterator: resolves one subkey at a time, only reading each
 /// leaf/index-list cell and `KeyNodeCell` as `.next()` is actually called.
 pub struct HiveKeysIter<'a> {
-    hive: MutexGuard<'a, HiveFiles>,
+    hive: HiveGuard<'a>,
     pending: VecDeque<u32>,
     /// The list cells already expanded: a list that names itself or an enclosing list is not
     /// expanded again, so the walk ends.
@@ -1272,7 +1380,7 @@ impl<'a> Iterator for HiveKeysIter<'a> {
 /// bounded metadata, not per-record cost — but each value's `KeyValueCell` and data cell are only
 /// read and decoded as `.next()` is actually called.
 pub struct HiveValuesIter<'a> {
-    hive: MutexGuard<'a, HiveFiles>,
+    hive: HiveGuard<'a>,
     pending: VecDeque<u32>,
     /// The data bytes read so far against what the hive holds: once a value would pass it, that
     /// value is a `LimitExceeded` error and the iterator ends.
@@ -2256,7 +2364,7 @@ impl HiveRegistryReader {
     /// Every currently-loaded hive paired with a human-readable label identifying it (used for
     /// `warn!` context and as the [RecoveredKey::parent_hint]/[RecoveredValue::key_hint]
     /// provenance placeholder — see [crate::recovery]'s module doc — not a real key path).
-    fn all_hives(&self) -> Vec<(String, &Mutex<HiveFiles>)> {
+    fn all_hives(&self) -> Vec<(String, &HiveSlot)> {
         let mut all = Vec::new();
         if let Some(h) = &self.sam {
             all.push(("SAM".to_string(), h));

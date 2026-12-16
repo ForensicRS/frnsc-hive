@@ -1490,3 +1490,111 @@ fn a_values_list_whose_slack_repeats_the_live_offset_lists_that_value_once() {
     assert_eq!(1, live(lazy));
     assert!(key.value("Live").is_ok());
 }
+
+// --- A registry shared by several threads (the parallel pipeline shares one per source) ---
+
+#[test]
+fn reentrant_lock_on_the_same_thread_fails_at_once() {
+    let reader = prepare_sam_reader();
+    let key = reader.key(r"HKLM\SAM\SAM\Domains\Builtin\Aliases").unwrap();
+    // A lazy iterator keeps the hive locked while it lives.
+    let mut keys = key.keys_iter().unwrap();
+    let started = std::time::Instant::now();
+    let err = reader.key(r"HKLM\SAM\SAM\Domains\Account").map(|_| ()).unwrap_err();
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "re-entry must not wait"
+    );
+    assert!(format!("{err:?}").contains("re-entrant"), "{err:?}");
+    assert!(keys.next().is_some());
+    drop(keys);
+    reader
+        .key(r"HKLM\SAM\SAM\Domains\Account")
+        .expect("the hive is free again");
+}
+
+#[test]
+fn threads_sharing_one_reader_all_succeed() {
+    let reader = std::sync::Arc::new(prepare_sam_reader());
+    let expected = {
+        let key = reader.key(r"HKLM\SAM\SAM\Domains\Builtin\Aliases").unwrap();
+        (
+            key.keys().unwrap().len(),
+            reader.key(r"HKLM\SAM\SAM\Domains\Builtin").unwrap().values().unwrap(),
+        )
+    };
+    let handles: Vec<_> = (0..8)
+        .map(|_| {
+            let reader = std::sync::Arc::clone(&reader);
+            let expected = expected.clone();
+            std::thread::spawn(move || {
+                for _ in 0..200 {
+                    let aliases = reader.key(r"HKLM\SAM\SAM\Domains\Builtin\Aliases").unwrap();
+                    assert_eq!(expected.0, aliases.keys_iter().unwrap().count());
+                    let builtin = reader.key(r"HKLM\SAM\SAM\Domains\Builtin").unwrap();
+                    assert_eq!(expected.1, builtin.values().unwrap());
+                }
+            })
+        })
+        .collect();
+    for handle in handles {
+        handle.join().expect("no thread may fail on a shared hive");
+    }
+}
+
+#[test]
+fn a_thread_waits_for_the_hive_another_thread_holds() {
+    let reader = std::sync::Arc::new(prepare_sam_reader());
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let holder = {
+        let reader = std::sync::Arc::clone(&reader);
+        std::thread::spawn(move || {
+            let key = reader.key(r"HKLM\SAM\SAM\Domains\Builtin\Aliases").unwrap();
+            let keys = key.keys_iter().unwrap();
+            held_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            drop(keys);
+        })
+    };
+    held_rx.recv().unwrap();
+    let waiter = {
+        let reader = std::sync::Arc::clone(&reader);
+        std::thread::spawn(move || reader.key(r"HKLM\SAM\SAM\Domains\Account").map(|_| ()))
+    };
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert!(
+        !waiter.is_finished(),
+        "the second thread waits while the first holds the hive"
+    );
+    release_tx.send(()).unwrap();
+    holder.join().unwrap();
+    waiter.join().unwrap().expect("it proceeds once the hive is released");
+}
+
+#[test]
+fn waiting_for_a_hive_has_a_deadline() {
+    let fs = init_virtual_fs();
+    let slot = std::sync::Arc::new(HiveSlot::new(
+        HiveFiles::new(FPathBuf::new(), read_sam_hive(&fs)).unwrap(),
+    ));
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let holder = {
+        let slot = std::sync::Arc::clone(&slot);
+        std::thread::spawn(move || {
+            let _guard = slot.lock().unwrap();
+            held_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        })
+    };
+    held_rx.recv().unwrap();
+    let err = slot
+        .lock_within(std::time::Duration::from_millis(50))
+        .map(|_| ())
+        .unwrap_err();
+    assert!(format!("{err:?}").contains("timed out"), "{err:?}");
+    release_tx.send(()).unwrap();
+    holder.join().unwrap();
+    slot.lock().expect("free after the holder is gone");
+}

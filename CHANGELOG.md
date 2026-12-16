@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- A `HiveRegistryReader` shared by several threads no longer fails with
+  `Error locking hive: WouldBlock`. A hive's lock was taken with `try_lock`, so a thread that found
+  the hive in use by another thread got an error instead of waiting (frnsc-pipeline `--parallel`
+  lost about 1,200 records of a triage this way, from `windows.registry.run_keys`, `bam`,
+  `shimcache` and others). Another thread's hold is now waited for, up to 60 s, then an error. A
+  thread asking for a hive it already holds (a key or value iterator still open) still gets an
+  immediate error naming the re-entry, as it would hang otherwise. The mounted-key table and
+  `other_hive_root` wait the same way.
+
 ### Added
 
 - A cargo-fuzz target, `hive_reader` (`fuzz/`), over the public reader: open, a bounded walk,
