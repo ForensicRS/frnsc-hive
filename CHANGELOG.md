@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A listing that cannot give what a key declares now says so. Entries that could not be read,
+  repeated offsets, an unreadable subkey list and a wrong count were skipped with only a log line,
+  so a damaged or hostile hive could lose keys and values with nothing to show for it. The
+  iterators now end with one `Err` item describing the shortfall, and so
+  `keys_partial_raw`/`values_partial_raw` report it as unreadable.
+- A values list is read up to the key's declared count, as Windows reads it. Offsets past it (list
+  slack, or a value hidden there) were listed as live values.
+- A key lists a subkey only if that node names it as its parent, and never the root, so subkey
+  lists that point at each other can no longer make a cycle to walk.
 - Deleted-key and value recovery missed every cell that was freed on its own: freeing turns the
   cell's size positive, and only cells still carrying a negative size (absorbed into a larger free
   block) were parsed. Recovery now takes the size field's magnitude, so it finds more, and reports

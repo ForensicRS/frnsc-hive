@@ -1032,14 +1032,14 @@ fn slot_cell(content: &[u8]) -> Vec<u8> {
 
 /// An `nk` with `subkeys` subkeys in the list at `list`.
 fn key_with_subkeys(name: &str, subkeys: u32, list: u32) -> Vec<u8> {
-    let mut content = key_node_content(name, 0, 0xFFFF_FFFF);
+    let mut content = key_node_content(name, 0, ROOT_CELL_OFFSET as u32);
     content[20..24].copy_from_slice(&subkeys.to_le_bytes());
     content[28..32].copy_from_slice(&list.to_le_bytes());
     content
 }
 
 fn plain_key(name: &str) -> Vec<u8> {
-    key_node_content(name, 0, 0xFFFF_FFFF)
+    key_node_content(name, 0, ROOT_CELL_OFFSET as u32)
 }
 
 /// An `lf` or `lh` list: each entry is a key-node offset and its hint (lf) or hash (lh).
@@ -1118,7 +1118,12 @@ fn names(keys: &[KeyEntry]) -> Vec<String> {
 
 fn lazy_names(reader: &dyn Registry, path: &str) -> Vec<String> {
     let key = reader.key(path).unwrap();
-    key.keys_iter().unwrap().map(|k| k.unwrap().name.to_string()).collect()
+    // The entries only: what a short listing adds after them is asserted in tests/incomplete_listings.rs.
+    key.keys_iter()
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|k| k.name.to_string())
+        .collect()
 }
 
 fn found_at(hive: &mut HiveFiles, path: &str) -> Option<u64> {
@@ -1151,7 +1156,7 @@ fn lookup_never_returns_a_sibling_for_a_missing_child() {
         key_with_subkeys("A", 1, slot(4)),
         plain_key("B"),
         leaf_list(b"lf", &[(slot(5), fast_hint("C"))]),
-        plain_key("C"),
+        key_node_content("C", 0, slot(2)),
     ]);
     assert_eq!(None, found_at(&mut hive, r"A\B"));
     assert_eq!(Some(slot(5) as u64), found_at(&mut hive, r"A\C"));
@@ -1232,7 +1237,7 @@ fn huge_declared_counts_reserve_nothing_up_front() {
     let reader = reader_from_slots(&cells);
     let key = reader.key(r"HKLM\SAM").unwrap();
     assert!(key.values().unwrap().is_empty());
-    assert_eq!(0, key.values_iter().unwrap().count());
+    assert_eq!(0, key.values_iter().unwrap().filter_map(Result::ok).count());
 }
 
 // --- Hostile structure: repeated, shared and overlapping cells must not multiply memory ----------
@@ -1257,7 +1262,7 @@ fn values_list(offsets: &[u32]) -> Vec<u8> {
 
 /// An `nk` with `values` values in the list at `list`.
 fn key_with_values(name: &str, values: u32, list: u32) -> Vec<u8> {
-    let mut content = key_node_content(name, 0, 0xFFFF_FFFF);
+    let mut content = key_node_content(name, 0, ROOT_CELL_OFFSET as u32);
     content[36..40].copy_from_slice(&values.to_le_bytes());
     content[40..44].copy_from_slice(&list.to_le_bytes());
     content
@@ -1328,22 +1333,18 @@ fn an_index_root_cycle_through_nested_roots_ends() {
 }
 
 #[test]
-fn a_key_that_lists_itself_as_a_subkey_lists_once_and_opens_to_itself() {
-    // A key-tree cycle: ROOT's subkeys list names ROOT. Each listing ends; the tree it describes
-    // is infinite, and a caller walking it must bound its own walk (depth or visited offsets).
+fn the_root_listed_as_its_own_subkey_is_not_one() {
+    // A key-tree cycle: ROOT's subkeys list names ROOT. Neither a listing nor a lookup follows it.
     let cells = [
         key_with_subkeys("ROOT", 2, slot(1)),
         leaf_list(b"lh", &[(slot(0), hash("ROOT")), (slot(2), hash("A"))]),
         plain_key("A"),
     ];
     let mut hive = hive_from_slots(&cells);
-    assert_eq!(
-        vec!["ROOT", "A"],
-        names(&keys_from_hive(&mut hive, ROOT_CELL_OFFSET).unwrap())
-    );
-    assert_eq!(Some(ROOT_CELL_OFFSET), found_at(&mut hive, r"ROOT\ROOT\ROOT"));
+    assert_eq!(vec!["A"], names(&keys_from_hive(&mut hive, ROOT_CELL_OFFSET).unwrap()));
+    assert_eq!(None, found_at(&mut hive, r"ROOT\ROOT\ROOT"));
     let reader = reader_from_slots(&cells);
-    assert_eq!(vec!["ROOT", "A"], lazy_names(&reader, r"HKLM\SAM"));
+    assert_eq!(vec!["A"], lazy_names(&reader, r"HKLM\SAM"));
 }
 
 #[test]
@@ -1377,7 +1378,7 @@ fn a_value_named_twice_is_listed_once() {
     let reader = reader_from_slots(&cells);
     let key = reader.key(r"HKLM\SAM").unwrap();
     assert_eq!(1, key.values().unwrap().len());
-    assert_eq!(1, key.values_iter().unwrap().count());
+    assert_eq!(1, key.values_iter().unwrap().filter_map(Result::ok).count());
     assert!(key.value("v").is_ok());
 }
 
@@ -1447,7 +1448,7 @@ fn overlapping_key_nodes_past_the_hive_size_are_refused() {
     let mut offsets = Vec::new();
     for i in 0..count {
         let at = i * STEP;
-        let mut content = key_node_content("", 0, 0xFFFF_FFFF);
+        let mut content = key_node_content("", 0, ROOT_CELL_OFFSET as u32);
         let name_len = REGION - at - 4 - content.len();
         let name_len_at = content.len() - 4;
         content[name_len_at..name_len_at + 2].copy_from_slice(&(name_len as u16).to_le_bytes());

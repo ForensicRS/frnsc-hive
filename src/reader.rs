@@ -899,19 +899,8 @@ fn read_value_from_hive(hive: &mut HiveFiles, offset: u64, value_name: &str) -> 
     };
     let key_values_list_offset = kn.key_values_list_offset;
     let number_key_values = kn.number_key_values;
-    let mut offsets = Vec::with_capacity(reserve_for(number_key_values));
-    // A key with no values has no values list: its offset is unset (0xFFFFFFFF), not a cell.
-    if number_key_values > 0 {
-        let values_cell_list = hive.get_cell_at_offset(key_values_list_offset as u64)?;
-        if let HiveCell::Invalid(ic) = values_cell_list {
-            for o in parse_offsets_list(&ic.content)? {
-                if o > ROOT_CELL_OFFSET as u32 && o < hive_bins_data_size {
-                    offsets.push(o);
-                }
-            }
-            dedup_value_offsets(&mut offsets, key_values_list_offset);
-        }
-    }
+    let (mut offsets, _) = value_offsets(hive, key_values_list_offset, number_key_values)?;
+    offsets.retain(|&o| o > ROOT_CELL_OFFSET as u32 && o < hive_bins_data_size);
     let mut data = None;
     for offset in offsets {
         let value_cell = match hive.get_cell_at_offset(offset as u64) {
@@ -958,15 +947,7 @@ fn values_from_hive(hive: &mut HiveFiles, offset: u64) -> ForensicResult<Vec<(Re
     };
     let key_values_list_offset = key_node.key_values_list_offset;
     let number_key_values = key_node.number_key_values;
-    let mut offsets = Vec::with_capacity(reserve_for(number_key_values));
-    // A key with no values has no values list: its offset is unset (0xFFFFFFFF), not a cell.
-    if number_key_values > 0 {
-        let values_cell_list = hive.get_cell_at_offset(key_values_list_offset as u64)?;
-        if let HiveCell::Invalid(ic) = values_cell_list {
-            offsets.extend(parse_offsets_list(&ic.content)?.into_iter().filter(|&o| o > 0));
-            dedup_value_offsets(&mut offsets, key_values_list_offset);
-        }
-    }
+    let (offsets, _) = value_offsets(hive, key_values_list_offset, number_key_values)?;
     let mut budget = ListingBudget::new(hive, "registry_values");
     let mut results = Vec::with_capacity(offsets.len());
     for offset in offsets {
@@ -990,37 +971,58 @@ fn values_from_hive(hive: &mut HiveFiles, offset: u64) -> ForensicResult<Vec<(Re
             Err(e) => warn!("skipping undecodable value {}: {:?}", name, e),
         }
     }
-    if results.len() > number_key_values as usize {
-        warn!(
-            "There are more elements ({}) than the key indicates ({})",
-            results.len(),
-            number_key_values
-        );
-    }
     hive.merge_mounted_values(offset, &mut results);
     Ok(results)
 }
 
-/// A capacity to reserve for `declared` items counted by a hive field. The field is untrusted:
-/// reserve at most this many and let the vector grow with what is really there.
-const MAX_RESERVED_ITEMS: usize = 1024;
-
-fn reserve_for(declared: u32) -> usize {
-    (declared as usize).min(MAX_RESERVED_ITEMS)
+/// The value-cell offsets of a key: the first `declared` entries of its values list, which is all
+/// Windows reads (the rest of the list cell is slack), each offset once (a value cell named twice
+/// is one value, and listing it again and again multiplies its data). Returns them with the number
+/// of repeats dropped. A list cell that is not plain data gives none.
+fn value_offsets(hive: &mut HiveFiles, list_offset: u32, declared: u32) -> ForensicResult<(Vec<u32>, usize)> {
+    // A key with no values has no values list: its offset is unset (0xFFFFFFFF), not a cell.
+    if declared == 0 {
+        return Ok((Vec::new(), 0));
+    }
+    let HiveCell::Invalid(list) = hive.get_cell_at_offset(list_offset as u64)? else {
+        return Ok((Vec::new(), 0));
+    };
+    let mut offsets = parse_offsets_list(&list.content)?;
+    offsets.truncate(declared as usize);
+    offsets.retain(|&o| o > 0);
+    let before = offsets.len();
+    let mut seen = BTreeSet::new();
+    offsets.retain(|o| seen.insert(*o));
+    let repeated = before - offsets.len();
+    Ok((offsets, repeated))
 }
 
-/// Drops the second and later copies of an offset in a key's values list: a value cell named
-/// twice is one value, not two (and listing it again and again multiplies its data).
-fn dedup_value_offsets(offsets: &mut Vec<u32>, list_offset: u32) {
-    let mut seen = BTreeSet::new();
-    let before = offsets.len();
-    offsets.retain(|o| seen.insert(*o));
-    if offsets.len() != before {
-        warn!(
-            "values list at offset={} names {} value cell(s) more than once: each is listed once",
-            list_offset,
-            before - offsets.len()
+/// Whether a key may list the key node at `offset` as its subkey: the node must name that key as
+/// its parent, and the root is nobody's subkey. What can be listed is therefore a tree, however
+/// the subkey lists of a damaged or hostile hive point at each other.
+fn is_child_of(node_parent: u32, offset: u32, parent: u64, root: u64) -> bool {
+    node_parent as u64 == parent && offset as u64 != root
+}
+
+/// Why a listing of a key's subkeys or values does not hold what the key declares, if it does not.
+struct Shortfall {
+    declared: u32,
+    found: usize,
+    repeated: usize,
+    foreign: usize,
+}
+
+impl Shortfall {
+    fn error(&self, operation: &'static str, list_offset: u32) -> Option<ForensicError> {
+        if self.found == self.declared as usize && self.repeated == 0 && self.foreign == 0 {
+            return None;
+        }
+        let message = format!(
+            "incomplete listing: the key declares {} entries and {} can be listed ({} named more than once, {} that name another parent; list at offset {list_offset})",
+            self.declared, self.found, self.repeated, self.foreign
         );
+        warn!("{operation}: {message}");
+        Some(ForensicError::registry_hive_error(operation, message))
     }
 }
 
@@ -1128,9 +1130,10 @@ fn subkey_entries(hive: &mut HiveFiles, list_offset: u32) -> ForensicResult<Vec<
 /// with `name` are checked first, the way Windows looks a key up; only when none of them is the
 /// key are the other entries checked, by their full names. A collision, or a hash or hint that
 /// is wrong, costs a full scan but never hides a key that is there.
-fn find_child(hive: &mut HiveFiles, list_offset: u32, name: &str) -> ForensicResult<Option<u64>> {
+fn find_child(hive: &mut HiveFiles, parent: u64, list_offset: u32, name: &str) -> ForensicResult<Option<u64>> {
     let entries = subkey_entries(hive, list_offset)?;
     let hash = crate::cell::HashLeafCell::hash_name(name);
+    let root = hive.root_cell.offset;
     let hinted = |hint: &ListHint| match hint {
         ListHint::Hash(h) => *h == hash,
         ListHint::Prefix(p) => name.get(..p.len()).is_some_and(|prefix| key_names_match(prefix, p)),
@@ -1142,7 +1145,7 @@ fn find_child(hive: &mut HiveFiles, list_offset: u32, name: &str) -> ForensicRes
                 continue;
             }
             if let Ok(HiveCell::KeyNode(kn)) = hive.get_cell_at_offset(*offset as u64) {
-                if key_names_match(&kn.key_name, name) {
+                if key_names_match(&kn.key_name, name) && is_child_of(kn.parent, *offset, parent, root) {
                     return Ok(Some(*offset as u64));
                 }
             }
@@ -1183,9 +1186,10 @@ fn keys_from_hive(hive: &mut HiveFiles, offset: u64) -> ForensicResult<Vec<KeyEn
     }
     let mut budget = ListingBudget::new(hive, "registry_subkeys");
     let mut subkeys = Vec::with_capacity(entries.len());
-    for (offset, _) in entries {
-        match hive.get_cell_at_offset(offset as u64) {
-            Ok(HiveCell::KeyNode(v)) => {
+    let root = hive.root_cell.offset;
+    for (child, _) in entries {
+        match hive.get_cell_at_offset(child as u64) {
+            Ok(HiveCell::KeyNode(v)) if is_child_of(v.parent, child, offset, root) => {
                 let entry = KeyEntry::new(
                     v.key_name.clone(),
                     Some(ForensicTimestamp::from_win_filetime(v.last_written_timestamp)),
@@ -1195,7 +1199,7 @@ fn keys_from_hive(hive: &mut HiveFiles, offset: u64) -> ForensicResult<Vec<KeyEn
                 subkeys.push(entry);
             }
             Ok(_) => {}
-            Err(e) => warn!("Error loading cell at offset={}: {:?}", offset, e),
+            Err(e) => warn!("Error loading cell at offset={}: {:?}", child, e),
         }
     }
     hive.merge_mounted_children(offset, &mut subkeys);
@@ -1331,14 +1335,25 @@ pub struct HiveKeysIter<'a> {
     /// The key nodes already yielded: a key named twice is listed once, as [Registry::keys_raw]
     /// lists it.
     seen_keys: BTreeSet<u32>,
+    /// The key being listed, its subkey list and the subkeys it declares.
+    parent: u64,
+    root: u64,
+    list_offset: u32,
+    shortfall: Shortfall,
+    reported: bool,
 }
 impl<'a> Iterator for HiveKeysIter<'a> {
     type Item = ForensicResult<KeyEntry>;
-    /// Never yields an `Err` today: an offset that does not resolve to a cell is skipped, as
-    /// [Registry::keys_raw] skips it.
+    /// An entry that cannot be listed is skipped. When the listing then holds other than what the
+    /// key declares, the last item is an `Err` that says so.
     fn next(&mut self) -> Option<ForensicResult<KeyEntry>> {
         loop {
-            let offset = self.pending.pop_front()?;
+            let Some(offset) = self.pending.pop_front() else {
+                if std::mem::replace(&mut self.reported, true) {
+                    return None;
+                }
+                return self.shortfall.error("registry_subkeys", self.list_offset).map(Err);
+            };
             let cell = match self.hive.get_cell_at_offset(offset as u64) {
                 Ok(c) => c,
                 Err(e) => {
@@ -1347,10 +1362,12 @@ impl<'a> Iterator for HiveKeysIter<'a> {
                 }
             };
             match cell {
-                HiveCell::KeyNode(_) if !self.seen_keys.insert(offset) => {
-                    warn!("key node at offset={} is listed again: listed once", offset);
+                HiveCell::KeyNode(_) if !self.seen_keys.insert(offset) => self.shortfall.repeated += 1,
+                HiveCell::KeyNode(v) if !is_child_of(v.parent, offset, self.parent, self.root) => {
+                    self.shortfall.foreign += 1;
                 }
                 HiveCell::KeyNode(v) => {
+                    self.shortfall.found += 1;
                     return Some(Ok(KeyEntry::new(
                         v.key_name.clone(),
                         Some(ForensicTimestamp::from_win_filetime(v.last_written_timestamp)),
@@ -1385,15 +1402,23 @@ pub struct HiveValuesIter<'a> {
     /// The data bytes read so far against what the hive holds: once a value would pass it, that
     /// value is a `LimitExceeded` error and the iterator ends.
     budget: ListingBudget,
+    list_offset: u32,
+    shortfall: Shortfall,
+    reported: bool,
 }
 impl<'a> Iterator for HiveValuesIter<'a> {
     type Item = ForensicResult<(RegString, RegValue)>;
     /// A value whose data cannot be decoded is an `Err` item, and the rest still come. An entry
-    /// of the offsets list that does not resolve to a value cell (the list cell's slack past the
-    /// key's value count, typically) is not a value, and is skipped.
+    /// that does not resolve to a value cell is skipped; when the listing then holds other than
+    /// what the key declares, the last item is an `Err` that says so.
     fn next(&mut self) -> Option<ForensicResult<(RegString, RegValue)>> {
         loop {
-            let offset = self.pending.pop_front()?;
+            let Some(offset) = self.pending.pop_front() else {
+                if std::mem::replace(&mut self.reported, true) {
+                    return None;
+                }
+                return self.shortfall.error("registry_values", self.list_offset).map(Err);
+            };
             let cell = match self.hive.get_cell_at_offset(offset as u64) {
                 Ok(c) => c,
                 Err(e) => {
@@ -1411,8 +1436,10 @@ impl<'a> Iterator for HiveValuesIter<'a> {
                 ),
                 _ => continue,
             };
+            self.shortfall.found += 1;
             if let Err(e) = self.budget.charge(stored_data_size(data_type, data_size)) {
                 self.pending.clear();
+                self.reported = true;
                 return Some(Err(e));
             }
             return Some(
@@ -1860,7 +1887,7 @@ impl HiveFiles {
             let child = if number_subkeys == 0 {
                 None
             } else {
-                find_child(self, subkeys_list_offset, segment)?
+                find_child(self, current, subkeys_list_offset, segment)?
             };
             current = child.ok_or_else(|| {
                 ForensicError::registry_key_not_found(PredefinedHive::LocalMachine, Some(segment.into()))
@@ -2294,20 +2321,21 @@ impl Registry for HiveRegistryReader {
                 };
                 let key_values_list_offset = key_node.key_values_list_offset;
                 let number_key_values = key_node.number_key_values;
-                let mut pending = VecDeque::with_capacity(reserve_for(number_key_values));
-                if number_key_values > 0 {
-                    let values_cell_list = hive.get_cell_at_offset(key_values_list_offset as u64)?;
-                    if let HiveCell::Invalid(ic) = values_cell_list {
-                        let mut offsets: Vec<u32> = parse_offsets_list(&ic.content)?
-                            .into_iter()
-                            .filter(|&o| o > 0)
-                            .collect();
-                        dedup_value_offsets(&mut offsets, key_values_list_offset);
-                        pending.extend(offsets);
-                    }
-                }
+                let (offsets, repeated) = value_offsets(&mut hive, key_values_list_offset, number_key_values)?;
                 let budget = ListingBudget::new(&hive, "registry_values");
-                Ok(Box::new(HiveValuesIter { hive, pending, budget }))
+                Ok(Box::new(HiveValuesIter {
+                    hive,
+                    pending: offsets.into(),
+                    budget,
+                    list_offset: key_values_list_offset,
+                    shortfall: Shortfall {
+                        declared: number_key_values,
+                        found: 0,
+                        repeated,
+                        foreign: 0,
+                    },
+                    reported: false,
+                }))
             }
         }
     }
@@ -2349,11 +2377,22 @@ impl Registry for HiveRegistryReader {
                 if number_subkeys > 0 {
                     pending.push_back(subkeys_list_offset);
                 }
+                let root = hive.root_cell.offset;
                 Ok(Box::new(HiveKeysIter {
+                    root,
                     hive,
                     pending,
                     seen_lists: BTreeSet::new(),
                     seen_keys: BTreeSet::new(),
+                    parent: offset,
+                    list_offset: subkeys_list_offset,
+                    shortfall: Shortfall {
+                        declared: number_subkeys,
+                        found: 0,
+                        repeated: 0,
+                        foreign: 0,
+                    },
+                    reported: false,
                 }))
             }
         }
