@@ -268,6 +268,42 @@ impl HiveRegistryReader {
         self.findings.lock().unwrap().clone()
     }
 
+    /// One `ProcessingError` finding per hive in which a read met cells it could not use: a key
+    /// or value that is damaged there looks absent. Grows as the hives are read, so ask after
+    /// reading; [Self::findings] holds what was found while loading.
+    pub fn read_losses(&self) -> Vec<Finding> {
+        let mut out = Vec::new();
+        for (name, slot) in self.all_hives() {
+            let Ok(hive) = try_lock_hive(slot) else {
+                out.push(Finding::from_error(
+                    format!("counting what hive {name} lost"),
+                    &ForensicError::other("hive", "the hive is in use".to_string()),
+                ));
+                continue;
+            };
+            if hive.lost_cells.is_empty() {
+                continue;
+            }
+            let first: Vec<String> = hive.lost_cells.iter().take(20).map(u64::to_string).collect();
+            let more = if hive.lost_cells.len() >= MAX_LOST_CELLS {
+                "at least "
+            } else {
+                ""
+            };
+            let what = format!(
+                "{more}{} cell(s) could not be used: the keys and values they held look absent \
+                 (offsets {})",
+                hive.lost_cells.len(),
+                first.join(", ")
+            );
+            out.push(Finding::from_error(
+                format!("reading hive {name}: {what}"),
+                &ForensicError::registry_cell_error("registry", what.clone()),
+            ));
+        }
+        out
+    }
+
     /// Appends `new` onto the accumulated [Self::findings], preserving insertion order.
     pub(crate) fn record_findings(&self, new: Vec<Finding>) {
         if new.is_empty() {
@@ -810,6 +846,14 @@ pub(crate) fn decode_value_cell(
     // Exactly the value's bytes: a cell is padded to 8 bytes, and a value larger than one cell
     // holds is a big-data (`db`) record of segments. Both used to reach callers raw.
     let data = value_data(hive, data_type, data_offset, data_size)?;
+    let width = match data_type {
+        value::DATA_TYPE_REG_DWORD | value::DATA_TYPE_REG_DWORD_BE => Some(4),
+        value::DATA_TYPE_REG_QWORD => Some(8),
+        _ => None,
+    };
+    if width.is_some_and(|width| data.len() != width) {
+        return Ok(RegValue::Unknown { ty: data_type, data });
+    }
     value::decode(data_type, flags, &data)
 }
 
@@ -886,6 +930,9 @@ fn value_data(hive: &mut HiveFiles, data_type: u32, data_offset: u32, data_size:
     Ok(out)
 }
 
+/// The most damaged cells remembered per hive: a count, so it must not grow with the damage.
+const MAX_LOST_CELLS: usize = 10_000;
+
 fn read_value_from_hive(hive: &mut HiveFiles, offset: u64, value_name: &str) -> ForensicResult<RegValue> {
     let hive_bins_data_size = hive.base_block.hive_bins_data_size;
     let cell = hive.get_cell_at_offset(offset)?;
@@ -900,19 +947,24 @@ fn read_value_from_hive(hive: &mut HiveFiles, offset: u64, value_name: &str) -> 
     let key_values_list_offset = kn.key_values_list_offset;
     let number_key_values = kn.number_key_values;
     let (mut offsets, _) = value_offsets(hive, key_values_list_offset, number_key_values)?;
-    offsets.retain(|&o| o > ROOT_CELL_OFFSET as u32 && o < hive_bins_data_size);
+    offsets.retain(|&o| {
+        let inside = o > ROOT_CELL_OFFSET as u32 && o < hive_bins_data_size;
+        if !inside {
+            hive.lost(o as u64);
+        }
+        inside
+    });
     let mut data = None;
     for offset in offsets {
-        let value_cell = match hive.get_cell_at_offset(offset as u64) {
-            Ok(v) => v,
-            Err(_) => continue,
-        };
-        if let HiveCell::KeyValue(kv) = value_cell {
+        match hive.get_cell_at_offset(offset as u64) {
             // Value names compare case-insensitively, as in Windows.
-            if key_names_match(&kv.value_name, value_name) {
-                data = Some((kv.data_offset, kv.data_size, kv.data_type, kv.flags));
-                break;
+            Ok(HiveCell::KeyValue(kv)) => {
+                if key_names_match(&kv.value_name, value_name) {
+                    data = Some((kv.data_offset, kv.data_size, kv.data_type, kv.flags));
+                    break;
+                }
             }
+            _ => hive.lost(offset as u64),
         }
     }
     let (data_offset, data_size, data_type, flags) = match data {
@@ -951,29 +1003,32 @@ fn values_from_hive(hive: &mut HiveFiles, offset: u64) -> ForensicResult<Vec<(Re
     let mut budget = ListingBudget::new(hive, "registry_values");
     let mut results = Vec::with_capacity(offsets.len());
     for offset in offsets {
-        let value_cell = match hive.get_cell_at_offset(offset as u64) {
-            Ok(v) => v,
-            Err(_) => continue,
-        };
-        let (name, data_type, data_offset, data_size, flags) = match value_cell {
-            HiveCell::KeyValue(kv) => (
+        let (name, data_type, data_offset, data_size, flags) = match hive.get_cell_at_offset(offset as u64) {
+            Ok(HiveCell::KeyValue(kv)) => (
                 kv.value_name.clone(),
                 kv.data_type,
                 kv.data_offset,
                 kv.data_size,
                 kv.flags,
             ),
-            _ => continue,
+            _ => {
+                hive.lost(offset as u64);
+                continue;
+            }
         };
         let stored = stored_data_size(data_type, data_size);
         if let Some(e) = budget.impossible(stored) {
             warn!("skipping value {}: {}", name, e);
+            hive.lost(offset as u64);
             continue;
         }
         budget.charge(stored)?;
         match decode_value_cell(hive, data_type, data_offset, data_size, flags) {
             Ok(v) => results.push((name, v)),
-            Err(e) => warn!("skipping undecodable value {}: {:?}", name, e),
+            Err(e) => {
+                warn!("skipping undecodable value {}: {:?}", name, e);
+                hive.lost(offset as u64);
+            }
         }
     }
     hive.merge_mounted_values(offset, &mut results);
@@ -989,11 +1044,18 @@ fn value_offsets(hive: &mut HiveFiles, list_offset: u32, declared: u32) -> Foren
     if declared == 0 {
         return Ok((Vec::new(), 0));
     }
-    let HiveCell::Invalid(list) = hive.get_cell_at_offset(list_offset as u64)? else {
+    let entries = match hive.get_cell_at_offset(list_offset as u64)? {
+        HiveCell::Invalid(list) => Some(parse_offsets_list(&list.content)?),
+        _ => None,
+    };
+    let Some(mut offsets) = entries else {
+        hive.lost(list_offset as u64);
         return Ok((Vec::new(), 0));
     };
-    let mut offsets = parse_offsets_list(&list.content)?;
     offsets.truncate(declared as usize);
+    if offsets.len() < declared as usize || offsets.contains(&0) {
+        hive.lost(list_offset as u64);
+    }
     offsets.retain(|&o| o > 0);
     let before = offsets.len();
     let mut seen = BTreeSet::new();
@@ -1115,6 +1177,7 @@ fn subkey_entries(hive: &mut HiveFiles, list_offset: u32) -> ForensicResult<Vec<
             Err(e) if top => return Err(e),
             Err(e) => {
                 warn!("skipping subkeys list at offset={}: {:?}", list, e);
+                hive.lost(list as u64);
                 continue;
             }
         };
@@ -1134,7 +1197,10 @@ fn subkey_entries(hive: &mut HiveFiles, list_offset: u32) -> ForensicResult<Vec<
                     "leaf/index cell",
                 ));
             }
-            _ => warn!("skipping a non-list cell at offset={} in a subkeys list", list),
+            _ => {
+                warn!("skipping a non-list cell at offset={} in a subkeys list", list);
+                hive.lost(list as u64);
+            }
         }
     }
     Ok(entries)
@@ -1159,10 +1225,16 @@ fn find_child(hive: &mut HiveFiles, parent: u64, list_offset: u32, name: &str) -
             if hinted(hint) != want_hinted {
                 continue;
             }
-            if let Ok(HiveCell::KeyNode(kn)) = hive.get_cell_at_offset(*offset as u64) {
-                if key_names_match(&kn.key_name, name) && is_child_of(kn.parent, *offset, parent, root) {
-                    return Ok(Some(*offset as u64));
+            match hive.get_cell_at_offset(*offset as u64) {
+                Ok(HiveCell::KeyNode(kn)) => {
+                    if key_names_match(&kn.key_name, name) {
+                        if is_child_of(kn.parent, *offset, parent, root) {
+                            return Ok(Some(*offset as u64));
+                        }
+                        hive.lost(*offset as u64);
+                    }
                 }
+                _ => hive.lost(*offset as u64),
             }
         }
     }
@@ -1180,6 +1252,7 @@ fn keys_from_hive(hive: &mut HiveFiles, offset: u64) -> ForensicResult<Vec<KeyEn
         }
     };
     let subkeys_list_offset = key_node.subkeys_list_offset;
+    let declared = key_node.number_subkeys;
     if key_node.number_subkeys == 0 {
         let mut subkeys = Vec::new();
         hive.merge_mounted_children(offset, &mut subkeys);
@@ -1202,6 +1275,7 @@ fn keys_from_hive(hive: &mut HiveFiles, offset: u64) -> ForensicResult<Vec<KeyEn
     let mut budget = ListingBudget::new(hive, "registry_subkeys");
     let mut subkeys = Vec::with_capacity(entries.len());
     let root = hive.root_cell.offset;
+    let mut bad_entry = false;
     for (child, _) in entries {
         match hive.get_cell_at_offset(child as u64) {
             Ok(HiveCell::KeyNode(v)) if is_child_of(v.parent, child, offset, root) => {
@@ -1213,9 +1287,20 @@ fn keys_from_hive(hive: &mut HiveFiles, offset: u64) -> ForensicResult<Vec<KeyEn
                 budget.charge(v.key_name_length as u64)?;
                 subkeys.push(entry);
             }
-            Ok(_) => {}
-            Err(e) => warn!("Error loading cell at offset={}: {:?}", child, e),
+            Ok(_) => {
+                hive.lost(child as u64);
+                bad_entry = true;
+            }
+            Err(e) => {
+                warn!("Error loading cell at offset={}: {:?}", child, e);
+                hive.lost(child as u64);
+                bad_entry = true;
+            }
         }
+    }
+    // A short list with no bad entry to blame is itself the damaged cell.
+    if !bad_entry && subkeys.len() < declared as usize {
+        hive.lost(subkeys_list_offset as u64);
     }
     hive.merge_mounted_children(offset, &mut subkeys);
     Ok(subkeys)
@@ -1356,6 +1441,8 @@ pub struct HiveKeysIter<'a> {
     list_offset: u32,
     shortfall: Shortfall,
     reported: bool,
+    /// An entry was already recorded as lost.
+    bad_entry: bool,
 }
 impl<'a> Iterator for HiveKeysIter<'a> {
     type Item = ForensicResult<KeyEntry>;
@@ -1367,12 +1454,20 @@ impl<'a> Iterator for HiveKeysIter<'a> {
                 if std::mem::replace(&mut self.reported, true) {
                     return None;
                 }
-                return self.shortfall.error("registry_subkeys", self.list_offset).map(Err);
+                let short = self.shortfall.error("registry_subkeys", self.list_offset);
+                // A short list with no bad entry to blame is itself the damaged cell.
+                let unexplained = !self.bad_entry && self.shortfall.found < self.shortfall.declared as usize;
+                if short.is_some() && unexplained {
+                    self.hive.lost(self.list_offset as u64);
+                }
+                return short.map(Err);
             };
             let cell = match self.hive.get_cell_at_offset(offset as u64) {
                 Ok(c) => c,
                 Err(e) => {
                     warn!("skipping subkey cell at offset={}: {:?}", offset, e);
+                    self.hive.lost(offset as u64);
+                    self.bad_entry = true;
                     continue;
                 }
             };
@@ -1380,6 +1475,8 @@ impl<'a> Iterator for HiveKeysIter<'a> {
                 HiveCell::KeyNode(_) if !self.seen_keys.insert(offset) => self.shortfall.repeated += 1,
                 HiveCell::KeyNode(v) if !is_child_of(v.parent, offset, self.parent, self.root) => {
                     self.shortfall.foreign += 1;
+                    self.hive.lost(offset as u64);
+                    self.bad_entry = true;
                 }
                 HiveCell::KeyNode(v) => {
                     self.shortfall.found += 1;
@@ -1401,7 +1498,10 @@ impl<'a> Iterator for HiveKeysIter<'a> {
                 HiveCell::FastLeaf(v) => self.pending.extend(v.elements.iter().map(|e| e.offset)),
                 HiveCell::IndexLeaf(v) => self.pending.extend(v.elements.iter().map(|e| e.offset)),
                 HiveCell::IndexRoot(v) => self.pending.extend(v.elements.iter().map(|e| e.subkeys_list_offset)),
-                _ => {}
+                _ => {
+                    self.hive.lost(offset as u64);
+                    self.bad_entry = true;
+                }
             }
         }
     }
@@ -1438,6 +1538,7 @@ impl<'a> Iterator for HiveValuesIter<'a> {
                 Ok(c) => c,
                 Err(e) => {
                     warn!("skipping value cell at offset={}: {:?}", offset, e);
+                    self.hive.lost(offset as u64);
                     continue;
                 }
             };
@@ -1449,12 +1550,16 @@ impl<'a> Iterator for HiveValuesIter<'a> {
                     kv.data_size,
                     kv.flags,
                 ),
-                _ => continue,
+                _ => {
+                    self.hive.lost(offset as u64);
+                    continue;
+                }
             };
             self.shortfall.found += 1;
             let stored = stored_data_size(data_type, data_size);
             if let Some(e) = self.budget.impossible(stored) {
                 warn!("skipping value {}: {}", name, e);
+                self.hive.lost(offset as u64);
                 return Some(Err(e));
             }
             if let Err(e) = self.budget.charge(stored) {
@@ -1467,6 +1572,7 @@ impl<'a> Iterator for HiveValuesIter<'a> {
                     Ok(v) => Ok((name, v)),
                     Err(e) => {
                         warn!("undecodable value {}: {:?}", name, e);
+                        self.hive.lost(offset as u64);
                         Err(e)
                     }
                 },
@@ -1482,6 +1588,8 @@ pub struct HiveFiles {
     pub(crate) root_cell: KeyNodeCell,
     pub(crate) cell_cache: CellCache,
     pub(crate) buffer: Vec<u8>,
+    /// Offsets of the cells a read could not use. See [`HiveRegistryReader::read_losses`].
+    lost_cells: BTreeSet<u64>,
     /// REG-injected keys/values mounted underneath this (otherwise real, on-disk) hive. Keyed by
     /// hive-relative paths — no leading `HKEY_LOCAL_MACHINE\<HIVE>\` or `HKEY_USERS\<guid>\`
     /// prefix — matching exactly what [Self::open_key_from_offset] receives as `key_name`. See
@@ -1511,6 +1619,12 @@ pub struct HiveFiles {
 }
 
 impl HiveFiles {
+    fn lost(&mut self, offset: u64) {
+        if self.lost_cells.len() < MAX_LOST_CELLS {
+            self.lost_cells.insert(offset);
+        }
+    }
+
     /// Like [Self::new_with_findings], but for callers that don't need the integrity findings
     /// collected during the parse (e.g. tests, or a caller constructing a [HiveFiles] to hand to
     /// [HiveRegistryReader::set_sam]/[HiveRegistryReader::set_software]/etc. directly).
@@ -1553,6 +1667,7 @@ impl HiveFiles {
             root_cell,
             cell_cache,
             buffer: vec![0u8; HIVE_BASE_BLOCK_SIZE as usize],
+            lost_cells: BTreeSet::new(),
             mounted: MountedMap::new(),
             mounted_keys: BTreeMap::new(),
             mounted_key_counter: 0,
@@ -2404,6 +2519,7 @@ impl Registry for HiveRegistryReader {
                     pending,
                     seen_lists: BTreeSet::new(),
                     seen_keys: BTreeSet::new(),
+                    bad_entry: false,
                     parent: offset,
                     list_offset: subkeys_list_offset,
                     shortfall: Shortfall {

@@ -24,6 +24,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   cell's size positive, and only cells still carrying a negative size (absorbed into a larger free
   block) were parsed. Recovery now takes the size field's magnitude, so it finds more, and reports
   on the same hive can differ from earlier versions.
+- A `REG_DWORD`, `REG_DWORD_BIG_ENDIAN` or `REG_QWORD` whose data has the wrong width is now
+  returned as `RegValue::Unknown` with its type and bytes. It was an error, and a value listing
+  left the value out (real `SOFTWARE` hives hold 8-byte `REG_DWORD`s).
 - A `HiveRegistryReader` shared by several threads no longer fails with
   `Error locking hive: WouldBlock`. A hive's lock was taken with `try_lock`, so a thread that found
   the hive in use by another thread got an error instead of waiting (frnsc-pipeline `--parallel`
@@ -35,6 +38,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `HiveRegistryReader::read_losses`: one finding per hive in which a read met cells it could not
+  use (a damaged subkey, value or list), so a key that looks absent can be told from one that was
+  not readable. Ask after reading. These were only log lines before.
 - A cargo-fuzz target, `hive_reader` (`fuzz/`), over the public reader: open, a bounded walk,
   fixed-path lookups and deleted-cell carving. See `AGENTS.md` for how to run it.
 - Users' class hives: `UsrClass.dat` is loaded next to each `NTUSER.DAT` as `HKU\<sid>_Classes`

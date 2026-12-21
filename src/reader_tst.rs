@@ -1599,3 +1599,121 @@ fn waiting_for_a_hive_has_a_deadline() {
     holder.join().unwrap();
     slot.lock().expect("free after the holder is gone");
 }
+
+// --- Read losses: what a damaged cell hid is countable, not only logged ----------------------
+
+fn loss_titles(reader: &HiveRegistryReader) -> Vec<String> {
+    reader.read_losses().iter().map(|f| f.title.to_string()).collect()
+}
+
+#[test]
+fn a_damaged_subkey_is_a_read_loss() {
+    // Slot 3 is a value, not a key; 0x7000_0000 is past the end of the hive.
+    let cells = [
+        key_with_subkeys("ROOT", 3, slot(1)),
+        leaf_list(
+            b"lh",
+            &[(slot(2), hash("A")), (slot(3), hash("B")), (0x7000_0000, hash("C"))],
+        ),
+        plain_key("A"),
+        value_cell("v", 4, 0x8000_0004, 7),
+    ];
+    for lazy in [false, true] {
+        let reader = reader_from_slots(&cells);
+        assert!(loss_titles(&reader).is_empty());
+        let listed = if lazy {
+            lazy_names(&reader, r"HKLM\SAM")
+        } else {
+            names(&reader.key(r"HKLM\SAM").unwrap().keys().unwrap())
+        };
+        assert_eq!(listed, vec!["A"]);
+        let titles = loss_titles(&reader);
+        assert_eq!(titles.len(), 1, "lazy={lazy}: {titles:?}");
+        assert!(titles[0].contains("2 cell(s)"), "{titles:?}");
+    }
+}
+
+#[test]
+fn a_damaged_value_is_a_read_loss_and_list_slack_is_not() {
+    // Two values declared: one reads, one is a key node. A third, past the count, is slack.
+    let cells = [
+        key_with_values("ROOT", 2, slot(1)),
+        values_list(&[slot(2), slot(3), 0x7000_0000]),
+        value_cell("good", 4, 0x8000_0004, 7),
+        plain_key("not a value"),
+    ];
+    for lazy in [false, true] {
+        let reader = reader_from_slots(&cells);
+        let key = reader.key(r"HKLM\SAM").unwrap();
+        let read = if lazy {
+            key.values_iter().unwrap().filter_map(Result::ok).count()
+        } else {
+            key.values().unwrap().len()
+        };
+        assert_eq!(read, 1);
+        let titles = loss_titles(&reader);
+        assert_eq!(titles.len(), 1, "lazy={lazy}: {titles:?}");
+        assert!(titles[0].contains("1 cell(s)"), "{titles:?}");
+    }
+}
+
+/// Looking the same damaged key up again counts nothing new.
+#[test]
+fn a_read_loss_is_counted_once() {
+    let cells = [
+        key_with_subkeys("ROOT", 2, slot(1)),
+        leaf_list(b"lh", &[(slot(2), hash("A")), (0x7000_0000, hash("B"))]),
+        plain_key("A"),
+    ];
+    let reader = reader_from_slots(&cells);
+    for _ in 0..3 {
+        reader.key(r"HKLM\SAM").unwrap().keys().unwrap();
+        assert!(reader.key(r"HKLM\SAM\B").is_err());
+    }
+    assert!(loss_titles(&reader)[0].contains("1 cell(s)"));
+}
+
+/// Real hives hold numbers of the wrong size (a REG_DWORD of 8 bytes): the bytes are evidence,
+/// kept under their declared type, not an error that drops the value from a listing.
+#[test]
+fn a_number_of_the_wrong_size_keeps_its_bytes() {
+    let data_at = slot(3);
+    let cells = [
+        key_with_values("ROOT", 1, slot(1)),
+        values_list(&[slot(2)]),
+        value_cell("odd", 4, 8, data_at),
+        vec![1, 0, 0, 0, 2, 0, 0, 0],
+    ];
+    let reader = reader_from_slots(&cells);
+    let key = reader.key(r"HKLM\SAM").unwrap();
+    let expected = RegValue::Unknown {
+        ty: 4,
+        data: vec![1, 0, 0, 0, 2, 0, 0, 0],
+    };
+    assert_eq!(key.values().unwrap()[0].1, expected);
+    assert_eq!(key.values_iter().unwrap().next().unwrap().unwrap().1, expected);
+    assert_eq!(key.value("odd").unwrap(), expected);
+    assert!(loss_titles(&reader).is_empty());
+}
+
+/// Every entry reads, but the key declares more than its list holds: the list is the damage.
+#[test]
+fn a_short_subkey_list_is_a_read_loss() {
+    let cells = [
+        key_with_subkeys("ROOT", 3, slot(1)),
+        leaf_list(b"lh", &[(slot(2), hash("A"))]),
+        plain_key("A"),
+    ];
+    for lazy in [false, true] {
+        let reader = reader_from_slots(&cells);
+        if lazy {
+            let key = reader.key(r"HKLM\SAM").unwrap();
+            assert_eq!(key.keys_iter().unwrap().filter_map(Result::ok).count(), 1);
+        } else {
+            reader.key(r"HKLM\SAM").unwrap().keys().unwrap();
+        }
+        let titles = loss_titles(&reader);
+        assert_eq!(titles.len(), 1, "lazy={lazy}: {titles:?}");
+        assert!(titles[0].contains("1 cell(s)"), "{titles:?}");
+    }
+}
