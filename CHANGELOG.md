@@ -24,6 +24,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   cell's size positive, and only cells still carrying a negative size (absorbed into a larger free
   block) were parsed. Recovery now takes the size field's magnitude, so it finds more, and reports
   on the same hive can differ from earlier versions.
+- Hive discovery reports a file in `system32/config` that has a machine hive's name but no `regf`
+  base block. A wiped or overwritten hive was skipped without a word.
 - A `REG_DWORD`, `REG_DWORD_BIG_ENDIAN` or `REG_QWORD` whose data has the wrong width is now
   returned as `RegValue::Unknown` with its type and bytes. It was an error, and a value listing
   left the value out (real `SOFTWARE` hives hold 8-byte `REG_DWORD`s).

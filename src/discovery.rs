@@ -85,7 +85,17 @@ pub fn find_hives(fs: &dyn FileSystem) -> HiveCandidates {
                     format!("its header names another hive ({hint})"),
                 )),
                 Ok(Some(_)) => machine.entry(hive).or_default().push(entry.path),
-                Ok(None) => {} // not a hive at all: a file that happens to be called SYSTEM
+                // Where Windows keeps the hive, a file that is not one is a lost hive.
+                // Anywhere else it is just a file that happens to be called SYSTEM.
+                Ok(None) if is_live_location(entry.path.as_path()) => {
+                    let what = format!("reading hive {}", entry.path);
+                    let why = "not a hive (no regf base block): wiped, truncated or overwritten";
+                    out.findings.push(Finding::from_error(
+                        what,
+                        &ForensicError::other("hive", why.to_string()),
+                    ));
+                }
+                Ok(None) => {}
                 Err(e) => out.errors.push(e),
             }
         } else if USER_HIVE_NAMES.iter().any(|n| lower.ends_with(n)) {
@@ -186,6 +196,13 @@ fn names_other_hive(hint: &str, expected: &str) -> bool {
     MACHINE_HIVES.contains(&last.as_str()) && !last.eq_ignore_ascii_case(expected)
 }
 
+/// Whether `path` is `…/system32/config/<name>`, where a running Windows keeps its hives.
+fn is_live_location(path: &FPath) -> bool {
+    let lower = path.as_str().replace('/', "\\").to_ascii_lowercase();
+    let mut parts = lower.rsplit('\\').skip(1);
+    parts.next() == Some("config") && parts.next() == Some("system32")
+}
+
 /// `(0 for a live config folder copy, depth, path)`, smallest first.
 fn rank(path: &FPath) -> (u8, usize, String) {
     let lower = path.as_str().replace('/', "\\").to_ascii_lowercase();
@@ -262,6 +279,27 @@ mod tests {
             b[0x30 + 2 * i..0x30 + 2 * i + 2].copy_from_slice(&u.to_le_bytes());
         }
         b
+    }
+
+    #[test]
+    fn a_wiped_hive_in_the_config_folder_is_reported() {
+        let fs = InMemoryVirtualFileSystem::new()
+            .with_file("C/Windows/System32/config/SYSTEM", vec![7u8; 8192])
+            .with_file("C/Windows/System32/config/SAM", Vec::new())
+            // Not the live location: Windows 10 leaves these empty, and a log may be so named.
+            .with_file("C/Windows/System32/config/RegBack/SOFTWARE", Vec::new())
+            .with_file("notes/SECURITY", b"not a hive".to_vec());
+        let found = find_hives(&fs);
+        assert!(found.machine.is_empty());
+        let titles: Vec<String> = found
+            .findings
+            .iter()
+            .filter(|f| f.category == FindingCategory::ProcessingError)
+            .map(|f| f.title.to_string())
+            .collect();
+        assert_eq!(titles.len(), 2, "{titles:?}");
+        assert!(titles.iter().any(|t| t.contains("config/SYSTEM")), "{titles:?}");
+        assert!(titles.iter().any(|t| t.contains("config/SAM")), "{titles:?}");
     }
 
     #[test]
