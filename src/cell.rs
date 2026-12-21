@@ -465,7 +465,18 @@ pub fn read_cell(data: &[u8], offset: u64) -> ForensicResult<HiveCell> {
             size: cell_len_i as u32,
         }));
     }
-    let cell_len = cell_len_i.unsigned_abs() as usize;
+    read_cell_of_length(data, cell_len_i.unsigned_abs() as usize, offset)
+}
+
+/// [read_cell] without the allocated-or-free test: parses the `cell_len` bytes at the start of
+/// `data` (size field included) whatever the sign of that field. Deleted-key carving needs it,
+/// because freeing a cell turns its size positive and leaves its content.
+pub(crate) fn read_cell_of_length(data: &[u8], cell_len: usize, offset: u64) -> ForensicResult<HiveCell> {
+    if data.len() < 6 {
+        return Err(ForensicError::registry_cell_error("cell", "too small"));
+    }
+    let mut reader = ByteReader::new(data);
+    reader.read_i32_le()?;
     // A declared length whose magnitude is smaller than the 4-byte length prefix itself is
     // corrupt/adversarial input: without this check, slicing `data[4..cell_len]` below would
     // panic (start index > end index) instead of returning an `Err`.

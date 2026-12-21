@@ -10,10 +10,9 @@
 //! (re-reading the hive-bins-data region rather than going through
 //! [crate::reader::HiveFiles::get_cell_at_offset]'s cache), keeping the raw bytes of every
 //! unallocated span instead of discarding them, and scans each one for leftover `nk`/`vk` cell
-//! bytes from a deleted key/value that the OS hasn't yet overwritten with new data. A deleted
-//! cell's own length prefix stays negative (as it was allocated when written) even though the
-//! *containing* free-list entry wrapping it now carries a positive one — that's exactly what this
-//! scan looks for.
+//! bytes from a deleted key/value that the OS hasn't yet overwritten with new data. A cell freed
+//! on its own has a positive length prefix; one absorbed into a larger free block can keep the
+//! negative prefix it was written with. The scan takes either.
 //!
 //! ## Forensic soundness: strict validation over recall
 //!
@@ -50,7 +49,7 @@
 
 use forensic_rs::prelude::*;
 
-use crate::cell::{HiveCell, KEY_NODE_SIGNATURE, KEY_VALUE_SIGNATURE, KeyNodeCell, KeyValueCell, read_cell};
+use crate::cell::{HiveCell, KEY_NODE_SIGNATURE, KEY_VALUE_SIGNATURE, KeyNodeCell, KeyValueCell, read_cell_of_length};
 use crate::reader::{HiveFiles, decode_value_cell};
 
 /// `FILETIME` for 2000-01-01 00:00:00 UTC — `(unix_seconds + 11_644_473_600) * 10_000_000` with
@@ -134,8 +133,12 @@ fn carve_span(bins: &[u8], span: &FreeSpan) -> Vec<(u64, HiveCell)> {
         if signature == *KEY_NODE_SIGNATURE || signature == *KEY_VALUE_SIGNATURE {
             // Bounded to `span_end`, never the whole buffer — a candidate must parse entirely
             // within the free span it was found in, not spill into an adjacent, unrelated cell.
+            // The size is negative in a cell absorbed into a larger free block, and positive in
+            // one that was freed on its own: only its magnitude says where the cell ends.
+            let size = [bins[pos], bins[pos + 1], bins[pos + 2], bins[pos + 3]];
+            let size = i32::from_le_bytes(size).unsigned_abs() as usize;
             if let Ok(cell @ (HiveCell::KeyNode(_) | HiveCell::KeyValue(_))) =
-                read_cell(&bins[pos..span_end], pos as u64)
+                read_cell_of_length(&bins[pos..span_end], size, pos as u64)
             {
                 found.push((pos as u64, cell));
             }
@@ -325,6 +328,31 @@ mod tst {
         bin.extend_from_slice(cell_bytes);
         bin.resize(BIN_SIZE, 0);
         bin
+    }
+
+    /// How Windows leaves a freed cell whose neighbours are still allocated: its own size turns
+    /// positive. No enclosing free block, no old negative prefix.
+    #[test]
+    fn recovers_a_deleted_key_whose_own_size_turned_positive() {
+        let mut cell = build_key_node_bytes("FreedKey", MIN_PLAUSIBLE_FILETIME + 1, 0xFFFF_FFFF);
+        let size = i32::from_le_bytes(cell[..4].try_into().unwrap()).unsigned_abs();
+        cell[..4].copy_from_slice(&size.to_le_bytes());
+        let cell_len = size as usize;
+
+        let mut bin = vec![0u8; 4096];
+        bin[..4].copy_from_slice(b"hbin");
+        bin[8..12].copy_from_slice(&4096u32.to_le_bytes());
+        bin[32..32 + cell.len()].copy_from_slice(&cell);
+        let rest = 4096 - 32 - cell_len;
+        bin[32 + cell_len..32 + cell_len + 4].copy_from_slice(&(-(rest as i32)).to_le_bytes());
+
+        let spans = find_free_spans(&bin);
+        assert_eq!(1, spans.len());
+        let found = carve_span(&bin, &spans[0]);
+        assert!(
+            matches!(&found[..], [(32, HiveCell::KeyNode(kn))] if kn.key_name.as_str() == "FreedKey"),
+            "{found:?}"
+        );
     }
 
     #[test]

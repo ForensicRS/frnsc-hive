@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Deleted-key and value recovery missed every cell that was freed on its own: freeing turns the
+  cell's size positive, and only cells still carrying a negative size (absorbed into a larger free
+  block) were parsed. Recovery now takes the size field's magnitude, so it finds more, and reports
+  on the same hive can differ from earlier versions.
 - A `HiveRegistryReader` shared by several threads no longer fails with
   `Error locking hive: WouldBlock`. A hive's lock was taken with `try_lock`, so a thread that found
   the hive in use by another thread got an error instead of waiting (frnsc-pipeline `--parallel`
