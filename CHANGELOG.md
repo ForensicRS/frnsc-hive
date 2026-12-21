@@ -14,6 +14,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   so a damaged or hostile hive could lose keys and values with nothing to show for it. The
   iterators now end with one `Err` item describing the shortfall, and so
   `keys_partial_raw`/`values_partial_raw` report it as unreadable.
+- One value claiming more data than the whole hive holds no longer hides the rest of its key's
+  values: it is reported on its own and the others are listed.
 - A values list is read up to the key's declared count, as Windows reads it. Offsets past it (list
   slack, or a value hidden there) were listed as live values.
 - A key lists a subkey only if that node names it as its parent, and never the root, so subkey

@@ -236,3 +236,18 @@ fn a_value_named_twice_is_listed_once_and_reported() {
     assert_eq!(names(&["one"]), listed);
     assert!(unreadable > 0);
 }
+
+#[test]
+fn one_value_claiming_an_impossible_size_does_not_hide_the_others() {
+    let mut t = tree();
+    let huge = t.bin.value("huge");
+    t.bin.patch(huge, 4, 0x7FFF_FFFF);
+    let values = [huge, t.bin.value("one")];
+    t.bin.list_values(t.a, &values);
+    let (reader, root) = open(t);
+    let a = reader.open_raw(&root, "a").unwrap();
+    let (listed, unreadable) = value_names(&reader, &a);
+    assert_eq!(names(&["one"]), listed);
+    assert_eq!(1, unreadable);
+    assert_eq!(1, reader.values_raw(&a).unwrap().len());
+}

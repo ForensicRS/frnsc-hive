@@ -965,7 +965,12 @@ fn values_from_hive(hive: &mut HiveFiles, offset: u64) -> ForensicResult<Vec<(Re
             ),
             _ => continue,
         };
-        budget.charge(stored_data_size(data_type, data_size))?;
+        let stored = stored_data_size(data_type, data_size);
+        if let Some(e) = budget.impossible(stored) {
+            warn!("skipping value {}: {}", name, e);
+            continue;
+        }
+        budget.charge(stored)?;
         match decode_value_cell(hive, data_type, data_offset, data_size, flags) {
             Ok(v) => results.push((name, v)),
             Err(e) => warn!("skipping undecodable value {}: {:?}", name, e),
@@ -1058,16 +1063,26 @@ impl ListingBudget {
     fn charge(&mut self, bytes: u64) -> ForensicResult<()> {
         let would_total = self.used.saturating_add(bytes);
         if would_total > self.max {
-            return Err(ForensicError::limit_exceeded(
-                self.operation,
-                forensic_rs::core::limits::LimitExceeded::ExpandedBytes {
-                    would_total,
-                    max: self.max,
-                },
-            ));
+            return Err(self.exceeded(would_total));
         }
         self.used = would_total;
         Ok(())
+    }
+
+    /// The error for one entry that claims more than the whole hive holds. It is a lie about that
+    /// entry alone, so it is not charged and the others are still listed.
+    fn impossible(&self, bytes: u64) -> Option<ForensicError> {
+        (bytes > self.max).then(|| self.exceeded(bytes))
+    }
+
+    fn exceeded(&self, would_total: u64) -> ForensicError {
+        ForensicError::limit_exceeded(
+            self.operation,
+            forensic_rs::core::limits::LimitExceeded::ExpandedBytes {
+                would_total,
+                max: self.max,
+            },
+        )
     }
 }
 
@@ -1437,7 +1452,12 @@ impl<'a> Iterator for HiveValuesIter<'a> {
                 _ => continue,
             };
             self.shortfall.found += 1;
-            if let Err(e) = self.budget.charge(stored_data_size(data_type, data_size)) {
+            let stored = stored_data_size(data_type, data_size);
+            if let Some(e) = self.budget.impossible(stored) {
+                warn!("skipping value {}: {}", name, e);
+                return Some(Err(e));
+            }
+            if let Err(e) = self.budget.charge(stored) {
                 self.pending.clear();
                 self.reported = true;
                 return Some(Err(e));
