@@ -554,6 +554,155 @@ fn build_hvle_entry(sequence_number: u32, hive_bins_data_size: u32, page_offset:
     entry
 }
 
+/// A log file as Windows lays it out: a base block whose primary sequence number is the one its
+/// first entry carries, then the entries.
+fn log_file(sequence: u32, entries: &[Vec<u8>]) -> Vec<u8> {
+    let mut log = vec![0u8; 512];
+    log[0..4].copy_from_slice(b"regf");
+    log[4..8].copy_from_slice(&sequence.to_le_bytes());
+    log[8..12].copy_from_slice(&sequence.to_le_bytes());
+    log[28..32].copy_from_slice(&6u32.to_le_bytes());
+    let mut checksum = log[..508]
+        .chunks_exact(4)
+        .fold(0u32, |c, w| c ^ u32::from_le_bytes([w[0], w[1], w[2], w[3]]));
+    checksum = match checksum {
+        u32::MAX => u32::MAX - 1,
+        0 => 1,
+        other => other,
+    };
+    log[508..512].copy_from_slice(&checksum.to_le_bytes());
+    for entry in entries {
+        log.extend_from_slice(entry);
+    }
+    log
+}
+
+/// What replaying `logs` onto a dirty SAM hive gives: the sequence reached, the root key's
+/// timestamp and the findings. The primary's secondary sequence is returned so a test can place
+/// the logs relative to it.
+fn replay_on_dirty_sam(logs: impl FnOnce(u32, u32) -> [Option<Vec<u8>>; 2]) -> (u32, Option<u32>, u64, Vec<Finding>) {
+    use forensic_rs::prelude::testing::InMemoryVirtualFileSystem;
+
+    let fs = init_virtual_fs();
+    let mut raw = Vec::new();
+    read_sam_hive(&fs).read_to_end(&mut raw).unwrap();
+    let base = read_base_block(&mut read_sam_hive(&fs), &mut Vec::new()).unwrap();
+    let secondary = base.sec_sequence;
+    raw[4..8].copy_from_slice(&secondary.wrapping_add(1).to_le_bytes());
+
+    let [log1, log2] = logs(secondary, base.hive_bins_data_size);
+    let mut mem = InMemoryVirtualFileSystem::new().with_file("primary", raw);
+    for (name, log) in [("log1", &log1), ("log2", &log2)] {
+        if let Some(bytes) = log {
+            mem = mem.with_file(name, bytes.clone());
+        }
+    }
+    let open = |name: &str| mem.open(FPath::new(name)).unwrap();
+    let mut findings = Vec::new();
+    let hive = HiveFiles::new_with_logs_and_findings(
+        FPathBuf::new(),
+        open("primary"),
+        log1.is_some().then(|| open("log1")),
+        log2.is_some().then(|| open("log2")),
+        &mut findings,
+    )
+    .unwrap();
+    (
+        secondary,
+        hive.log_recovery_applied(),
+        hive.get_root_cell().unwrap().last_written_timestamp,
+        findings,
+    )
+}
+
+/// An entry that writes `value` over the root key's timestamp.
+fn timestamp_entry(sequence: u32, bins_size: u32, value: u64) -> Vec<u8> {
+    build_hvle_entry(sequence, bins_size, 40, &value.to_le_bytes())
+}
+
+fn unreplayed(findings: &[Finding]) -> usize {
+    findings
+        .iter()
+        .filter(|f| f.metadata.keys().any(|k| k == UNREPLAYED_LOGS_METADATA))
+        .count()
+}
+
+/// Windows writes the primary file late: the logs are often far ahead of it.
+#[test]
+fn replay_starts_at_the_log_s_own_sequence_however_far_the_primary_lags() {
+    let (s, applied, timestamp, findings) = replay_on_dirty_sam(|s, size| {
+        let first = s + 120;
+        [
+            Some(log_file(
+                first,
+                &[timestamp_entry(first, size, 1), timestamp_entry(first + 1, size, 2)],
+            )),
+            None,
+        ]
+    });
+    assert_eq!(applied, Some(s + 121));
+    assert_eq!(timestamp, 2);
+    assert_eq!(unreplayed(&findings), 0, "{findings:?}");
+}
+
+#[test]
+fn the_earlier_log_is_applied_first_and_the_other_continues_it() {
+    let (s, applied, timestamp, _) = replay_on_dirty_sam(|s, size| {
+        [
+            Some(log_file(s + 12, &[timestamp_entry(s + 12, size, 3)])),
+            Some(log_file(
+                s + 10,
+                &[timestamp_entry(s + 10, size, 1), timestamp_entry(s + 11, size, 2)],
+            )),
+        ]
+    });
+    assert_eq!(applied, Some(s + 12));
+    assert_eq!(timestamp, 3);
+}
+
+/// Recovery stops at a gap. What lies past it was not applied, and that is said.
+#[test]
+fn entries_past_a_gap_between_the_logs_are_not_applied_and_are_reported() {
+    let (s, applied, timestamp, findings) = replay_on_dirty_sam(|s, size| {
+        [
+            Some(log_file(s + 10, &[timestamp_entry(s + 10, size, 1)])),
+            Some(log_file(s + 15, &[timestamp_entry(s + 15, size, 2)])),
+        ]
+    });
+    assert_eq!(applied, Some(s + 10));
+    assert_eq!(timestamp, 1);
+    assert_eq!(unreplayed(&findings), 1, "{findings:?}");
+}
+
+/// A log older than what the primary already holds would roll it back.
+#[test]
+fn a_log_older_than_the_primary_is_not_applied() {
+    let (_, applied, _, findings) = replay_on_dirty_sam(|s, size| {
+        let old = s - 5;
+        [Some(log_file(old, &[timestamp_entry(old, size, 9)])), Some(Vec::new())]
+    });
+    assert_eq!(applied, None);
+    assert_eq!(unreplayed(&findings), 1, "{findings:?}");
+    assert!(
+        !findings.iter().any(|f| f.category == FindingCategory::ProcessingError),
+        "{findings:?}"
+    );
+}
+
+#[test]
+fn a_log_without_a_valid_header_is_reported_and_not_applied() {
+    let (_, applied, _, findings) = replay_on_dirty_sam(|s, size| {
+        let mut log = log_file(s + 2, &[timestamp_entry(s + 2, size, 9)]);
+        log[100] ^= 0xFF;
+        [Some(log), None]
+    });
+    assert_eq!(applied, None);
+    assert!(
+        findings.iter().any(|f| f.category == FindingCategory::ProcessingError),
+        "{findings:?}"
+    );
+}
+
 #[test]
 fn log_replay_patches_root_cell_timestamp_of_a_real_hive() {
     use forensic_rs::prelude::testing::InMemoryVirtualFileSystem;
@@ -581,11 +730,7 @@ fn log_replay_patches_root_cell_timestamp_of_a_real_hive() {
         40,
         &new_timestamp.to_le_bytes(),
     );
-    // Real .LOG1/.LOG2 files carry their own 512-byte first sector before entries begin at
-    // LOG_ENTRIES_START_OFFSET (see log.rs) — pad with zeros here since read_log_entries doesn't
-    // validate the log's own base block, only seeks past it.
-    let mut log1_bytes = vec![0u8; 512];
-    log1_bytes.extend_from_slice(&entry);
+    let log1_bytes = log_file(new_prim_sequence, &[entry]);
 
     let mem_fs = InMemoryVirtualFileSystem::new()
         .with_file("primary", raw)

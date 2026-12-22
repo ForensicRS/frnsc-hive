@@ -20,9 +20,12 @@
 //! `[40..size)` (the page references plus page data); Hash-2 is [marvin32] over the entry's first
 //! 32 bytes (including Hash-1). Both use [MARVIN32_SEED].
 //!
-//! Recovery walks entries starting from the primary's current `prim_sequence`, requiring strictly
-//! consecutive sequence numbers, and stops (without erroring — see [read_log_entries]) at the
-//! first gap or invalid/unhashable entry.
+//! A log's base block names the sequence number its first entry carries. Windows writes the primary
+//! file late, so that number is often far past the primary's own: recovery takes the logs that are
+//! not older than the primary's *secondary* sequence number, the earlier one first, applies
+//! consecutive entries, and goes on into the other log only if it continues the run (see
+//! [select_entries_to_apply]). It stops (without erroring — see [read_log_entries]) at the first
+//! gap or invalid/unhashable entry.
 //!
 //! ## Marvin32 verification note
 //!
@@ -41,6 +44,8 @@ use forensic_rs::prelude::{
     ByteReader, Finding, FindingCategory, FindingSeverity, ForensicError, ForensicResult, VirtualFile,
 };
 use forensic_rs::warn;
+
+use crate::hive::checksum_is_correct;
 
 pub const LOG_ENTRY_SIGNATURE: [u8; 4] = *b"HvLE";
 /// `BaseBlock::file_type` value for a new-format log file (a primary hive uses `0`).
@@ -326,29 +331,88 @@ pub fn read_log_entries(file: &mut Box<dyn VirtualFile>, findings: &mut Vec<Find
     Ok(entries)
 }
 
-/// Merges entries from `log1`/`log2` (already parsed via [read_log_entries]) into the ordered
-/// subsequence to apply: starting from `start_sequence` (the primary's current `prim_sequence`),
-/// repeatedly looks in either input for an entry whose `sequence_number` equals the next expected
-/// value, appends it, and advances; stops at the first gap neither log covers. Since this crate
-/// only needs the final reconstructed bytes (not to replicate live-write log-rotation semantics),
-/// selecting purely by "which log has the next needed sequence number" is simpler than yarp's
-/// two-phase "earlier log first, then continue into the other log" selection while producing an
-/// equivalent result. Known simplification: no special handling for `u32` sequence-number
-/// wraparound (would need ~4 billion writes between checkpoints to matter in practice).
-pub fn select_entries_to_apply(start_sequence: u32, log1: &[LogEntry], log2: &[LogEntry]) -> Vec<LogEntry> {
-    let mut selected = Vec::new();
-    let mut expected = start_sequence;
-    loop {
-        let next = log1.iter().chain(log2.iter()).find(|e| e.sequence_number == expected);
-        match next {
-            Some(entry) => {
-                selected.push(entry.clone());
-                expected = expected.wrapping_add(1);
+/// One transaction log: the sequence number its base block names, and its entries.
+#[derive(Debug, Clone, Default)]
+pub struct TransactionLog {
+    pub sequence_number: u32,
+    pub entries: Vec<LogEntry>,
+}
+
+/// Reads a log file's base block and entries. An empty file is no log. One whose base block is not
+/// a valid hive base block can't say where its entries start: it is reported and not used.
+pub fn read_log(
+    file: &mut Box<dyn VirtualFile>,
+    findings: &mut Vec<Finding>,
+) -> ForensicResult<Option<TransactionLog>> {
+    let mut header = Vec::with_capacity(LOG_ENTRIES_START_OFFSET as usize);
+    file.seek(std::io::SeekFrom::Start(0))?;
+    std::io::Read::read_to_end(
+        &mut std::io::Read::take(&mut *file, LOG_ENTRIES_START_OFFSET),
+        &mut header,
+    )?;
+    if header.is_empty() {
+        return Ok(None);
+    }
+    if !header.starts_with(b"regf") || !checksum_is_correct(&header) {
+        return Err(ForensicError::registry_hive_error(
+            "hive_log_base_block",
+            "not a transaction log base block with a correct checksum",
+        ));
+    }
+    let sequence_number = ByteReader::new(&header[4..8]).read_u32_le()?;
+    Ok(Some(TransactionLog {
+        sequence_number,
+        entries: read_log_entries(file, findings)?,
+    }))
+}
+
+/// What [select_entries_to_apply] picked.
+#[derive(Debug, Default)]
+pub struct Selection {
+    pub entries: Vec<LogEntry>,
+    /// The first sequence number of a later log that does not continue the entries picked: what it
+    /// holds was not applied.
+    pub after_gap: Option<u32>,
+}
+
+/// The entries to apply to a dirty primary whose secondary sequence number is `secondary`.
+///
+/// A log is usable when it is not older than the primary and its first entry carries the number
+/// its base block names. The earlier usable log goes first; the other one only continues it, with
+/// the next number. Sequence numbers wrapping past `u32::MAX` are not handled.
+pub fn select_entries_to_apply(secondary: u32, logs: &[TransactionLog]) -> Selection {
+    let mut usable: Vec<&TransactionLog> = logs
+        .iter()
+        .filter(|log| {
+            log.sequence_number >= secondary
+                && log
+                    .entries
+                    .first()
+                    .is_some_and(|e| e.sequence_number == log.sequence_number)
+        })
+        .collect();
+    // Of two that start at the same number, the longer one has everything the other has.
+    usable.sort_by_key(|log| (log.sequence_number, std::cmp::Reverse(log.entries.len())));
+
+    let mut selection = Selection::default();
+    for log in usable {
+        let next = selection.entries.last().map(|e| e.sequence_number.wrapping_add(1));
+        if next.is_some_and(|n| n != log.sequence_number) {
+            if next.is_some_and(|n| log.sequence_number > n) {
+                selection.after_gap = Some(log.sequence_number);
             }
-            None => break,
+            continue;
+        }
+        let mut expected = log.sequence_number;
+        for entry in &log.entries {
+            if entry.sequence_number != expected {
+                break;
+            }
+            selection.entries.push(entry.clone());
+            expected = expected.wrapping_add(1);
         }
     }
-    selected
+    selection
 }
 
 /// Applies `entries` (already ordered/selected via [select_entries_to_apply]) onto `bins`, an
@@ -594,36 +658,40 @@ mod tst {
         }
     }
 
+    fn log(sequence_number: u32, entries: &[u32]) -> TransactionLog {
+        TransactionLog {
+            sequence_number,
+            entries: entries.iter().copied().map(entry_with_seq).collect(),
+        }
+    }
+
+    fn picked(secondary: u32, logs: &[TransactionLog]) -> Vec<u32> {
+        select_entries_to_apply(secondary, logs)
+            .entries
+            .iter()
+            .map(|e| e.sequence_number)
+            .collect()
+    }
+
+    /// Sectors left from an earlier use of the file follow the live entries with older numbers.
     #[test]
-    fn selects_consecutive_entries_split_across_both_logs() {
-        let log1 = vec![entry_with_seq(10), entry_with_seq(12)];
-        let log2 = vec![entry_with_seq(11), entry_with_seq(13)];
-        let selected = select_entries_to_apply(10, &log1, &log2);
-        let seqs: Vec<u32> = selected.iter().map(|e| e.sequence_number).collect();
-        assert_eq!(vec![10, 11, 12, 13], seqs);
+    fn a_log_s_run_ends_where_its_numbers_stop_following() {
+        assert_eq!(picked(10, &[log(20, &[20, 21, 9])]), [20, 21]);
     }
 
     #[test]
-    fn stops_at_first_gap() {
-        let log1 = vec![entry_with_seq(10), entry_with_seq(11)];
-        let log2 = vec![entry_with_seq(13)]; // gap at 12
-        let selected = select_entries_to_apply(10, &log1, &log2);
-        let seqs: Vec<u32> = selected.iter().map(|e| e.sequence_number).collect();
-        assert_eq!(vec![10, 11], seqs);
+    fn a_log_whose_first_entry_is_not_the_one_it_names_is_not_used() {
+        assert!(picked(10, &[log(20, &[19, 20])]).is_empty());
     }
 
     #[test]
-    fn empty_logs_select_nothing() {
-        assert!(select_entries_to_apply(10, &[], &[]).is_empty());
+    fn of_two_logs_starting_alike_the_longer_run_is_taken() {
+        assert_eq!(picked(10, &[log(10, &[10]), log(10, &[10, 11])]), [10, 11]);
     }
 
     #[test]
-    fn duplicate_sequence_number_in_both_logs_picks_one_and_continues() {
-        let log1 = vec![entry_with_seq(10)];
-        let log2 = vec![entry_with_seq(10), entry_with_seq(11)];
-        let selected = select_entries_to_apply(10, &log1, &log2);
-        let seqs: Vec<u32> = selected.iter().map(|e| e.sequence_number).collect();
-        assert_eq!(vec![10, 11], seqs);
+    fn no_logs_select_nothing() {
+        assert!(picked(10, &[]).is_empty());
     }
 
     // --- apply_entries -----------------------------------------------------------------------------

@@ -41,7 +41,7 @@ use crate::{
     cell_cache::CellCache,
     consts::{HIVE_BASE_BLOCK_SIZE, ROOT_CELL_OFFSET},
     hive::{BaseBlock, read_base_block, read_cells, read_hive_bin_at_file_position},
-    log::{apply_entries, read_log_entries, select_entries_to_apply},
+    log::{apply_entries, read_log, select_entries_to_apply},
     mounted_map::{MountedCell, MountedMap},
     recovery,
     value::{self, BIG_DATA_SEGMENT_SIZE, DATA_TYPE_NONE, decode_resident_value, parse_offsets_list},
@@ -1744,20 +1744,38 @@ impl HiveFiles {
         // hive opened with no logs at all is exactly the same forensic concern (stale/unpatched
         // reads) as one opened with logs that don't cover the gap, and must fall through to the
         // same `to_apply.is_empty()` Finding below rather than returning silently.
-        let read_log = |f: Option<Box<dyn VirtualFile>>, name: &str, findings: &mut Vec<Finding>| match f {
-            Some(mut file) => read_log_entries(&mut file, findings).unwrap_or_else(|e| {
-                warn!("Error reading {name}: {:?}", e);
-                findings.push(Finding::from_error(format!("reading {name}"), &e));
-                Vec::new()
-            }),
-            None => Vec::new(),
-        };
-        let entries1 = read_log(log1, ".LOG1", findings);
-        let entries2 = read_log(log2, ".LOG2", findings);
-        let to_apply = select_entries_to_apply(hive.base_block.prim_sequence, &entries1, &entries2);
+        let mut logs = Vec::with_capacity(2);
+        for (file, name) in [(log1, ".LOG1"), (log2, ".LOG2")] {
+            let Some(mut file) = file else { continue };
+            match read_log(&mut file, findings) {
+                Ok(Some(log)) => logs.push(log),
+                Ok(None) => {}
+                Err(e) => {
+                    warn!("Error reading {name}: {:?}", e);
+                    findings.push(Finding::from_error(format!("reading {name}"), &e));
+                }
+            }
+        }
+        let selection = select_entries_to_apply(hive.base_block.sec_sequence, &logs);
+        if let Some(first) = selection.after_gap {
+            findings.push(
+                Finding::new(
+                    FindingSeverity::Medium,
+                    FindingCategory::IntegrityIssue,
+                    "Transaction log entries after a gap were not applied",
+                )
+                .with_description(format!(
+                    "Hive at {}: a log starting at sequence {first} does not continue the entries \
+                     applied from the other one, so its changes are missing.",
+                    hive.location
+                ))
+                .with_metadata(Text::Borrowed(UNREPLAYED_LOGS_METADATA), Text::Borrowed("true")),
+            );
+        }
+        let to_apply = selection.entries;
         if to_apply.is_empty() {
             warn!(
-                "Hive at {} is dirty (sequence {} != {}) but no log entries cover the gap; opening with unpatched bytes",
+                "Hive at {} is dirty (sequence {} != {}) but no log entries can be applied; opening with unpatched bytes",
                 hive.location, hive.base_block.prim_sequence, hive.base_block.sec_sequence
             );
             findings.push(
@@ -1768,7 +1786,7 @@ impl HiveFiles {
                 )
                 .with_description(format!(
                     "Hive at {} is dirty (primary sequence {} != secondary sequence {}) but no \
-                     available .LOG1/.LOG2 entries cover the gap; it was opened using its \
+                     available .LOG1/.LOG2 entries could be applied; it was opened using its \
                      original, unpatched bytes, so reads may reflect stale/pre-crash state.",
                     hive.location, hive.base_block.prim_sequence, hive.base_block.sec_sequence
                 ))

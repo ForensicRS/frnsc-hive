@@ -14,6 +14,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Transaction logs of real hives were not replayed. Replay looked for an entry carrying the
+  primary's own sequence number, but Windows writes the primary late and the logs are usually far
+  past it, so a dirty hive was read with its old content. Replay now follows the log's base block:
+  the logs not older than the primary's secondary sequence number, the earlier one first, the
+  other only if it continues the run. A log without a valid base block is reported and not used,
+  and entries left beyond a gap are reported. Registry results read from dirty hives before this
+  may differ.
+- **Breaking:** `log::select_entries_to_apply` takes the secondary sequence number and the logs
+  read by the new `log::read_log`, and returns a `log::Selection`.
 - Walking a deep hive key by key took memory with the square of its depth, as the full path of every
   key opened was kept: a 4 MB hive with keys nested 40,000 deep took 1.7 GB. A parent and a name
   are kept now, and a path is built only when a `.reg` overlay is mounted.
