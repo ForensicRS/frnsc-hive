@@ -976,8 +976,8 @@ fn read_value_from_hive(hive: &mut HiveFiles, offset: u64, value_name: &str) -> 
         None => {
             // Not among this key's real values — check for a value mounted directly on this same
             // (real) key's hive-relative path, if known (see HiveFiles::merge_mounted_values).
-            if let Some(path) = hive.real_key_paths.get(&offset) {
-                if let Some(v) = hive.mounted.get_value(path, value_name) {
+            if let Some(path) = hive.mounted_path(offset) {
+                if let Some(v) = hive.mounted.get_value(&path, value_name) {
                     return Ok(v);
                 }
             }
@@ -1612,7 +1612,7 @@ pub struct HiveFiles {
     /// (e.g. only ever reached by raw offset) won't have mounted overlays merged, which is a
     /// narrower, accepted version of the "chained opens into non-root real keys" limitation noted
     /// on [Self::open_key_from_offset].
-    pub(crate) real_key_paths: BTreeMap<u64, String>,
+    pub(crate) real_key_paths: BTreeMap<u64, (u64, Box<str>)>,
     /// An in-memory, log-replay-patched copy of the hive-bins-data region, populated only when
     /// [Self::new_with_logs] actually applied at least one log entry. When `Some`,
     /// [Self::get_cell_at_offset] reads from here instead of seeking `primary` — clean hives and
@@ -1675,7 +1675,7 @@ impl HiveFiles {
             mounted: MountedMap::new(),
             mounted_keys: BTreeMap::new(),
             mounted_key_counter: 0,
-            real_key_paths: BTreeMap::from([(ROOT_CELL_OFFSET, String::new())]),
+            real_key_paths: BTreeMap::from([(ROOT_CELL_OFFSET, (ROOT_CELL_OFFSET, Box::default()))]),
             patched_bins: None,
             recovered_sequence: None,
         })
@@ -1932,34 +1932,50 @@ impl HiveFiles {
         }
     }
 
+    /// The hive-relative path of the key at `offset`, to look up what is mounted on it. `None` if
+    /// the key was not reached by name, or if nothing is mounted: the path is only built when it
+    /// can matter, as building one costs its length.
+    fn mounted_path(&self, offset: u64) -> Option<String> {
+        if self.mounted.cell.is_empty() {
+            return None;
+        }
+        let mut names = Vec::new();
+        let mut at = offset;
+        while at != ROOT_CELL_OFFSET {
+            let (parent, name) = self.real_key_paths.get(&at)?;
+            names.push(&**name);
+            at = *parent;
+        }
+        names.reverse();
+        Some(names.join("\\"))
+    }
+
     /// Records that `result_offset` (the outcome of resolving `key_name` relative to
-    /// `base_offset`) corresponds to the hive-relative path `real_key_paths[base_offset] +
-    /// key_name`, if `base_offset`'s own path is already known (a no-op otherwise — degrades
+    /// `base_offset`) is `key_name` under `base_offset`, if
+    /// `base_offset`'s own path is already known (a no-op otherwise — degrades
     /// gracefully rather than guessing). A no-op for an empty `key_name` (root re-open), since
     /// `result_offset == base_offset` then and there's nothing new to record.
     fn record_real_path(&mut self, base_offset: u64, key_name: &str, result_offset: u64) {
         if key_name.is_empty() {
             return;
         }
-        let Some(base_path) = self.real_key_paths.get(&base_offset) else {
-            return;
-        };
-        let full_path = if base_path.is_empty() {
-            key_name.to_string()
-        } else {
-            format!("{base_path}\\{key_name}")
-        };
-        self.real_key_paths.insert(result_offset, full_path);
+        // Parent and name rather than the full path: full paths take memory with the square of the
+        // depth. The first entry for a key stands, which also keeps the chain of parents acyclic.
+        if self.real_key_paths.contains_key(&base_offset) {
+            self.real_key_paths
+                .entry(result_offset)
+                .or_insert_with(|| (base_offset, key_name.into()));
+        }
     }
 
     /// If `offset` was reached through a path-based open, appends any children mounted directly
     /// under that same path (see [Self::real_key_paths]) to `keys` — real subkeys always take
     /// precedence, so a mounted name that collides with an already-listed real subkey is skipped.
     fn merge_mounted_children(&self, offset: u64, keys: &mut Vec<KeyEntry>) {
-        let Some(path) = self.real_key_paths.get(&offset) else {
+        let Some(path) = self.mounted_path(offset) else {
             return;
         };
-        let Some(cell) = self.mounted.get_cell(path) else {
+        let Some(cell) = self.mounted.get_cell(&path) else {
             return;
         };
         for entry in mounted_cell_keys(cell) {
@@ -1973,10 +1989,10 @@ impl HiveFiles {
     /// under that same path to `values` — real values always take precedence over a same-named
     /// mounted value.
     fn merge_mounted_values(&self, offset: u64, values: &mut Vec<(RegString, RegValue)>) {
-        let Some(path) = self.real_key_paths.get(&offset) else {
+        let Some(path) = self.mounted_path(offset) else {
             return;
         };
-        let Some(cell) = self.mounted.get_cell(path) else {
+        let Some(cell) = self.mounted.get_cell(&path) else {
             return;
         };
         for entry in mounted_cell_values(cell) {

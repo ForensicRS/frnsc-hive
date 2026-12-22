@@ -14,6 +14,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Walking a deep hive key by key took memory with the square of its depth, as the full path of every
+  key opened was kept: a 4 MB hive with keys nested 40,000 deep took 1.7 GB. A parent and a name
+  are kept now, and a path is built only when a `.reg` overlay is mounted.
 - A listing that cannot give what a key declares now says so. Entries that could not be read,
   repeated offsets, an unreadable subkey list and a wrong count were skipped with only a log line,
   so a damaged or hostile hive could lose keys and values with nothing to show for it. The
