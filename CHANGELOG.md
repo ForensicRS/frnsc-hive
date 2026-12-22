@@ -21,6 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   other only if it continues the run. A log without a valid base block is reported and not used,
   and entries left beyond a gap are reported. Registry results read from dirty hives before this
   may differ.
+- A log stored in another case than its hive (`ntuser.dat.LOG1` beside `NTUSER.DAT`) is found.
 - **Breaking:** `log::select_entries_to_apply` takes the secondary sequence number and the logs
   read by the new `log::read_log`, and returns a `log::Selection`.
 - Walking a deep hive key by key took memory with the square of its depth, as the full path of every

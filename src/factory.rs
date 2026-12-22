@@ -12,6 +12,7 @@ use forensic_rs::prelude::*;
 use forensic_rs::traits::format::{FormatFactory, MountContext, MountKind, Mounted, ProbeScore};
 
 use crate::hive::{checksum_is_correct, is_valid_base_block};
+use crate::log::open_companion;
 use crate::reader::{HiveFiles, HiveRegistryReader};
 
 /// A discovered (or absent) `.LOG1`/`.LOG2` companion file — matches the parameter type
@@ -65,8 +66,9 @@ impl HiveFormatFactory {
         let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
             return (None, None);
         };
-        let log1 = ctx.fs().open(parent.join(format!("{name}.LOG1")).as_path()).ok();
-        let log2 = ctx.fs().open(parent.join(format!("{name}.LOG2")).as_path()).ok();
+        let fs: &dyn FileSystem = ctx.fs().as_ref();
+        let log1 = open_companion(fs, parent, &format!("{name}.LOG1"));
+        let log2 = open_companion(fs, parent, &format!("{name}.LOG2"));
         (log1, log2)
     }
 }

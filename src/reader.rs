@@ -41,7 +41,7 @@ use crate::{
     cell_cache::CellCache,
     consts::{HIVE_BASE_BLOCK_SIZE, ROOT_CELL_OFFSET},
     hive::{BaseBlock, read_base_block, read_cells, read_hive_bin_at_file_position},
-    log::{apply_entries, read_log, select_entries_to_apply},
+    log::{apply_entries, open_companion, read_log, select_entries_to_apply},
     mounted_map::{MountedCell, MountedMap},
     recovery,
     value::{self, BIG_DATA_SEGMENT_SIZE, DATA_TYPE_NONE, decode_resident_value, parse_offsets_list},
@@ -2688,15 +2688,7 @@ pub fn open_hive_with_logs(
 ) -> Option<HiveFiles> {
     let primary_path = base_path.join(name);
     let primary = fs.open(primary_path.as_path()).ok()?;
-    let mut logs: [Option<Box<dyn VirtualFile>>; 2] = [None, None];
-    for (i, log) in logs.iter_mut().enumerate() {
-        let log_i = base_path.join(format!("{name}.LOG{}", i + 1));
-        match fs.open(log_i.as_path()) {
-            Ok(v) => *log = Some(v),
-            Err(e) => debug!("Cannot open hive log {}: {:?}", log_i, e),
-        };
-    }
-    let [log1, log2] = logs;
+    let [log1, log2] = [1, 2].map(|i| open_companion(fs.as_ref(), base_path, &format!("{name}.LOG{i}")));
     let path_display = primary_path.to_string();
     match HiveFiles::new_with_logs_and_findings(primary_path, primary, log1, log2, findings) {
         Ok(hive) => Some(hive),

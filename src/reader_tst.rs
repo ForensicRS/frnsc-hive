@@ -703,6 +703,46 @@ fn a_log_without_a_valid_header_is_reported_and_not_applied() {
     );
 }
 
+/// Windows ignores case in names, so a collection can hold `ntuser.dat.LOG1` beside
+/// `NTUSER.DAT`. Both ways of opening a hive must find it.
+#[test]
+fn a_log_named_in_another_case_is_found() {
+    use forensic_rs::core::limits::{Limits, MemorySpillStore};
+    use forensic_rs::core::locator::LocatorSegment;
+    use forensic_rs::prelude::testing::InMemoryVirtualFileSystem;
+    use forensic_rs::traits::format::{FormatFactory, MountContext, Mounted};
+
+    let fs = init_virtual_fs();
+    let mut raw = Vec::new();
+    read_sam_hive(&fs).read_to_end(&mut raw).unwrap();
+    let base = read_base_block(&mut read_sam_hive(&fs), &mut Vec::new()).unwrap();
+    let next = base.sec_sequence.wrapping_add(1);
+    raw[4..8].copy_from_slice(&next.to_le_bytes());
+    let log = log_file(next, &[timestamp_entry(next, base.hive_bins_data_size, 7)]);
+    let mem: Arc<dyn FileSystem> = Arc::new(
+        InMemoryVirtualFileSystem::new()
+            .with_file("Config/SAM", raw)
+            .with_file("Config/sam.log1", log),
+    );
+
+    let mut findings = Vec::new();
+    let hive = open_hive_with_logs(&mem, FPath::new("Config"), "SAM", &mut findings).unwrap();
+    assert_eq!(hive.log_recovery_applied(), Some(next), "{findings:?}");
+
+    let locator = EvidenceLocator::root().push(LocatorSegment::Path(FPathBuf::from("Config/SAM")));
+    let (limits, spill) = (Limits::default(), MemorySpillStore::default());
+    let cancel = forensic_rs::core::cancel::CancellationToken::default();
+    let ctx = MountContext::new(&mem, &locator, &limits, 0, &spill, None, &cancel);
+    let primary = mem.open(FPath::new("Config/SAM")).unwrap();
+    let mounted = crate::factory::HiveFormatFactory::new().mount(primary, &ctx).unwrap();
+    let Mounted::Registry(registry) = mounted else {
+        panic!("not a registry");
+    };
+    let root = registry.key(r"HKLM\SAM").unwrap();
+    let written = root.info().unwrap().last_write_time.unwrap();
+    assert_eq!(written.to_win_filetime().unwrap(), 7);
+}
+
 #[test]
 fn log_replay_patches_root_cell_timestamp_of_a_real_hive() {
     use forensic_rs::prelude::testing::InMemoryVirtualFileSystem;

@@ -41,7 +41,8 @@
 //! bug rather than merely re-checking this file's own logic against itself.
 
 use forensic_rs::prelude::{
-    ByteReader, Finding, FindingCategory, FindingSeverity, ForensicError, ForensicResult, VirtualFile,
+    ByteReader, FPath, FileSystem, Finding, FindingCategory, FindingSeverity, ForensicError, ForensicResult,
+    VirtualFile,
 };
 use forensic_rs::warn;
 
@@ -364,6 +365,20 @@ pub fn read_log(
         sequence_number,
         entries: read_log_entries(file, findings)?,
     }))
+}
+
+/// Opens the log `name` in `folder`, in whatever case it is stored: Windows ignores case, and a
+/// collection can hold `ntuser.dat.LOG1` beside `NTUSER.DAT`.
+pub(crate) fn open_companion(fs: &dyn FileSystem, folder: &FPath, name: &str) -> Option<Box<dyn VirtualFile>> {
+    if let Ok(file) = fs.open(folder.join(name).as_path()) {
+        return Some(file);
+    }
+    let entry = fs
+        .read_dir(folder)
+        .ok()?
+        .filter_map(Result::ok)
+        .find(|e| e.file_name().is_some_and(|n| n.eq_ignore_ascii_case(name)))?;
+    fs.open(entry.path.as_path()).ok()
 }
 
 /// What [select_entries_to_apply] picked.
