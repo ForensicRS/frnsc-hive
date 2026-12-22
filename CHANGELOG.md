@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `HiveRegistryReader::for_each_deleted` carves one hive at a time and names it, which the flat
+  lists of `RecoverDeleted` cannot do for a key whose parent is known.
 - The findings of a dirty hive read without its transaction logs carry
   `reader::UNREPLAYED_LOGS_METADATA`, so a consumer can count them without matching titles.
 

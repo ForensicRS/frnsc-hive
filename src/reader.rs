@@ -2666,6 +2666,31 @@ impl RecoverDeleted for HiveRegistryReader {
     }
 }
 
+/// What one hive's unallocated cells still hold. See [HiveRegistryReader::for_each_deleted].
+#[derive(Debug, Clone)]
+pub struct HiveDeleted {
+    pub keys: Vec<Recovered<RecoveredKey>>,
+    pub values: Vec<Recovered<RecoveredValue>>,
+}
+
+impl HiveRegistryReader {
+    /// Carves deleted keys and values one hive at a time, naming the hive (`SYSTEM`,
+    /// `User:<sid>`, …), so that only one hive's results are held at once. [RecoverDeleted] gives
+    /// the same items as one list, where a key whose parent is still known does not say which
+    /// hive it came from. A hive that cannot be scanned is given as an `Err`.
+    pub fn for_each_deleted(&self, mut each: impl FnMut(&str, ForensicResult<HiveDeleted>)) {
+        for (label, hive) in self.all_hives() {
+            let found = try_lock_hive(hive).and_then(|mut hive| {
+                Ok(HiveDeleted {
+                    keys: recovery::scan_deleted_keys(&mut hive)?,
+                    values: recovery::scan_deleted_values(&mut hive)?,
+                })
+            });
+            each(&label, found);
+        }
+    }
+}
+
 /// `path`'s directory and file name, for [open_hive_with_logs].
 fn split(path: &FPath) -> (&FPath, &str) {
     (
