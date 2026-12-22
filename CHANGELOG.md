@@ -16,6 +16,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `REG_SZ` and `REG_EXPAND_SZ` data of an unnamed (default) value, or of one with a non-ASCII name,
+  came out with a NUL after every character unless it was short enough to be stored in the value
+  cell: the flag that says how the value's *name* is stored was read as the encoding of its data.
 - Transaction logs of real hives were not replayed. Replay looked for an entry carrying the
   primary's own sequence number, but Windows writes the primary late and the logs are usually far
   past it, so a dirty hive was read with its old content. Replay now follows the log's base block:

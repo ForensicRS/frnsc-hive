@@ -113,12 +113,13 @@ pub fn decode_resident_value(data_type: u32, data_offset: u32, cached_size: i32)
 pub const BIG_DATA_SEGMENT_SIZE: usize = 16_344;
 
 /// Decodes a non-resident value's data, `data` being exactly its `data_size` bytes (the start of
-/// its data cell, or a big-data record's segments joined). `flags` is the `KeyValueCell`'s: bit 0
-/// set means a `REG_SZ`/`REG_EXPAND_SZ` is UTF-16, clear means it is stored as ASCII.
+/// its data cell, or a big-data record's segments joined). String data is UTF-16LE whatever the
+/// `KeyValueCell`'s `flags` say: their bit 0 (`VALUE_COMP_NAME`) is about how the value's name is
+/// stored, so it is not used here.
 ///
 /// Shared by the file reader and any other source of cells (a hive read from memory): fetching
 /// the bytes is the caller's, decoding them is the same everywhere.
-pub fn decode(data_type: u32, flags: u16, data: &[u8]) -> ForensicResult<RegValue> {
+pub fn decode(data_type: u32, _flags: u16, data: &[u8]) -> ForensicResult<RegValue> {
     let cell = InvalidCell {
         offset: 0,
         content: data.to_vec(),
@@ -126,11 +127,7 @@ pub fn decode(data_type: u32, flags: u16, data: &[u8]) -> ForensicResult<RegValu
     Ok(match data_type {
         DATA_TYPE_NONE => RegValue::None,
         DATA_TYPE_REG_SZ | DATA_TYPE_REG_EXPAND_SZ => {
-            let s = if flags & 1 == 0 {
-                RegString::utf8(cell.reg_sz_ascii_bytes())
-            } else {
-                RegString::utf16le_value(data)
-            };
+            let s = RegString::utf16le_value(data);
             if data_type == DATA_TYPE_REG_EXPAND_SZ {
                 RegValue::ExpandSZ(s)
             } else {
@@ -169,9 +166,12 @@ mod tests {
         let sz = decode(DATA_TYPE_REG_SZ, 1, &utf16("abc\0")).unwrap();
         assert!(matches!(sz, RegValue::SZ(_)));
         assert_eq!(text_and_raw(sz), ("abc".into(), utf16("abc\0")));
-        let ascii = decode(DATA_TYPE_REG_SZ, 0, b"abc\0").unwrap();
-        assert!(matches!(ascii, RegValue::SZ(_)));
-        assert_eq!(text_and_raw(ascii).0, "abc");
+        // Bit 0 says how the value's name is stored, not its data: an unnamed (default) value
+        // has it clear and its string is still UTF-16.
+        let unnamed = decode(DATA_TYPE_REG_SZ, 0, &utf16("abc\0")).unwrap();
+        assert_eq!(text_and_raw(unnamed), ("abc".into(), utf16("abc\0")));
+        let unnamed = decode(DATA_TYPE_REG_EXPAND_SZ, 0, &utf16("%x%\0")).unwrap();
+        assert_eq!(text_and_raw(unnamed).0, "%x%");
         let expand = decode(DATA_TYPE_REG_EXPAND_SZ, 1, &utf16("%x%\0")).unwrap();
         assert!(matches!(expand, RegValue::ExpandSZ(_)));
         assert_eq!(text_and_raw(expand).0, "%x%");
