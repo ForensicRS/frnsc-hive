@@ -930,6 +930,10 @@ fn value_data(hive: &mut HiveFiles, data_type: u32, data_offset: u32, data_size:
     Ok(out)
 }
 
+/// The metadata key on the findings of a dirty hive that was read without its transaction logs:
+/// what only they hold is missing from it.
+pub const UNREPLAYED_LOGS_METADATA: &str = "hive.unreplayed_logs";
+
 /// The most damaged cells remembered per hive: a count, so it must not grow with the damage.
 const MAX_LOST_CELLS: usize = 10_000;
 
@@ -1731,7 +1735,8 @@ impl HiveFiles {
                      than the primary file itself ({file_size} bytes); this is inconsistent with \
                      a genuine hive and log replay was skipped to avoid an unbounded allocation.",
                     hive.location
-                )),
+                ))
+                .with_metadata(Text::Borrowed(UNREPLAYED_LOGS_METADATA), Text::Borrowed("true")),
             );
             return Ok(hive);
         }
@@ -1766,7 +1771,8 @@ impl HiveFiles {
                      available .LOG1/.LOG2 entries cover the gap; it was opened using its \
                      original, unpatched bytes, so reads may reflect stale/pre-crash state.",
                     hive.location, hive.base_block.prim_sequence, hive.base_block.sec_sequence
-                )),
+                ))
+                .with_metadata(Text::Borrowed(UNREPLAYED_LOGS_METADATA), Text::Borrowed("true")),
             );
             return Ok(hive);
         }
@@ -1799,7 +1805,8 @@ impl HiveFiles {
                      it was opened using its original, unpatched bytes, so reads may reflect \
                      stale/pre-crash state.",
                     hive.location
-                )),
+                ))
+                .with_metadata(Text::Borrowed(UNREPLAYED_LOGS_METADATA), Text::Borrowed("true")),
             );
             return Ok(hive);
         };

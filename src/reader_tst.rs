@@ -1717,3 +1717,30 @@ fn a_short_subkey_list_is_a_read_loss() {
         assert!(titles[0].contains("1 cell(s)"), "{titles:?}");
     }
 }
+
+/// A dirty hive read without its logs may be missing what only they hold: the finding says so in
+/// a field a consumer can count, not only in its title.
+#[test]
+fn a_dirty_hive_read_without_its_logs_is_marked() {
+    use forensic_rs::prelude::testing::InMemoryVirtualFileSystem;
+    let open = |sequences: [u32; 2], size: Option<u32>| {
+        let mut raw = hive_bytes_from_slots(&[plain_key("ROOT")]);
+        raw[4..8].copy_from_slice(&sequences[0].to_le_bytes());
+        raw[8..12].copy_from_slice(&sequences[1].to_le_bytes());
+        if let Some(size) = size {
+            raw[40..44].copy_from_slice(&size.to_le_bytes());
+        }
+        let fs = InMemoryVirtualFileSystem::new().with_file("primary", raw);
+        let primary = fs.open(FPath::new("primary")).unwrap();
+        let mut findings = Vec::new();
+        HiveFiles::new_with_logs_and_findings(FPathBuf::new(), primary, None, None, &mut findings).unwrap();
+        findings
+            .iter()
+            .filter(|f| f.metadata.keys().any(|k| k == UNREPLAYED_LOGS_METADATA))
+            .count()
+    };
+    assert_eq!(open([2, 1], None), 1);
+    // A dirty hive whose header is too implausible to replay is unreplayed too.
+    assert_eq!(open([2, 1], Some(0x4000_0000)), 1);
+    assert_eq!(open([1, 1], None), 0);
+}

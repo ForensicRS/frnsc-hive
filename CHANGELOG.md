@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- The findings of a dirty hive read without its transaction logs carry
+  `reader::UNREPLAYED_LOGS_METADATA`, so a consumer can count them without matching titles.
+
 ### Fixed
 
 - A listing that cannot give what a key declares now says so. Entries that could not be read,
